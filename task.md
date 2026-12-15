@@ -1,12 +1,9 @@
-Integrate pyinstaller.
+Review the whole application with robustness in mind.
+Improve the robustness overall.
 
-The goal is to create a single file executable.
-
-I guess pyinstall should end up in requirement-dev.txt.
-
-"make release" should compile the single file exe.
-"make install" should depend on "release" and copy the final exe
-in ~/bin
+For example, if run_shell reaches timeout, make sure the whole process
+tree created gets killed correctly to avoid having dangling process still
+running in the background.
 
 You may have to update AGENTS.md and README.md
 Once you're done, please commit you changes.
