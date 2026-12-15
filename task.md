@@ -1,5 +1,6 @@
-Add command line parameters:
-- base_url: default value = "http://localhost:9931/v1"
-- model: default value = "local". If model parameter is not given, the model name should be the first one the proxy can provide.
+1. Move the code in a package (coding_harness).
+2. Replace main.sh by a Makefile:
+ - make run: starts the application, dependency setup.
+ - make setup: creates the venv if it does not exists.
 
-Once you're done, please commit your changes.
+Commit your changes when you're done.
