@@ -12,7 +12,7 @@ timeout), `read_file` (with optional 1-based inclusive line ranges),
 ```sh
 make run            # set up dependencies, then implement task.md
 make run ARGS="--prompt 'Fix the failing tests'"
-make check          # lint, format-check and type-check the code
+make check          # lint, format-check, type-check and run the unit tests
 ```
 
 `make run` creates the virtual environment (via `make setup`) and launches

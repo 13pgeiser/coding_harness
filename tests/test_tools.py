@@ -1,0 +1,271 @@
+"""Tests for the local tool implementations in coding_harness.tools."""
+
+import subprocess
+
+import pytest
+
+from coding_harness.tools import ToolExecution, execute_tool, tools
+
+# --- Tool definitions ------------------------------------------------------
+
+
+def test_all_tools_are_defined():
+    names = {t["function"]["name"] for t in tools}
+    assert names == {"run_shell", "read_file", "write_file", "edit_file", "multi_edit"}
+
+
+@pytest.mark.parametrize(
+    ("name", "required"),
+    [
+        ("run_shell", ["command"]),
+        ("write_file", ["path", "content"]),
+        ("edit_file", ["path", "old_text", "new_text"]),
+        ("multi_edit", ["path", "edits"]),
+        ("read_file", ["path"]),
+    ],
+)
+def test_tool_schemas(name, required):
+    spec = next(t for t in tools if t["function"]["name"] == name)
+    assert spec["type"] == "function"
+    assert spec["function"]["description"]
+    assert spec["function"]["parameters"]["required"] == required
+
+
+# --- run_shell ------------------------------------------------------------
+
+
+def test_run_shell_captures_stdout():
+    res = execute_tool("run_shell", {"command": "echo hello"})
+    assert res.stdout == "hello\n"
+    assert res.stderr == ""
+    assert "hello" in res.result
+
+
+def test_run_shell_captures_stderr_and_exit_code():
+    res = execute_tool("run_shell", {"command": "echo oops >&2; exit 3"})
+    assert res.stderr == "oops\n"
+    assert "oops" in res.result
+
+
+def test_run_shell_reports_stdout_and_stderr_sections():
+    res = execute_tool("run_shell", {"command": "echo out; echo err >&2"})
+    assert res.result.startswith("STDOUT:\nout\n")
+    assert "STDERR:\nerr\n" in res.result
+
+
+def test_run_shell_uses_shell():
+    # Piping only works because the command runs through a shell.
+    res = execute_tool("run_shell", {"command": "echo abc | rev"})
+    assert res.stdout == "cba\n"
+
+
+# --- write_file / read_file ----------------------------------------------
+
+
+def test_write_and_read_roundtrip(tmp_path):
+    path = tmp_path / "a.txt"
+    res = execute_tool(
+        "write_file", {"path": str(path), "content": "line1\nline2\nline3\n"}
+    )
+    assert res.result == f"Successfully wrote to {path}"
+    assert (
+        execute_tool("read_file", {"path": str(path)}).result == "line1\nline2\nline3\n"
+    )
+
+
+def test_write_file_overwrites(tmp_path):
+    path = tmp_path / "a.txt"
+    execute_tool("write_file", {"path": str(path), "content": "first"})
+    execute_tool("write_file", {"path": str(path), "content": "second"})
+    assert execute_tool("read_file", {"path": str(path)}).result == "second"
+
+
+def test_read_file_full_file_has_no_line_numbers(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("one\ntwo\n")
+    assert execute_tool("read_file", {"path": str(path)}).result == "one\ntwo\n"
+
+
+def test_read_file_range_is_numbered_and_inclusive(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("one\ntwo\nthree\n")
+    res = execute_tool("read_file", {"path": str(path), "start_line": 2, "end_line": 3})
+    assert res.result == "2: two\n3: three\n"
+
+
+def test_read_file_start_line_only(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("one\ntwo\nthree\n")
+    res = execute_tool("read_file", {"path": str(path), "start_line": 2})
+    assert res.result == "2: two\n3: three\n"
+
+
+def test_read_file_end_line_only(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("one\ntwo\nthree\n")
+    res = execute_tool("read_file", {"path": str(path), "end_line": 2})
+    assert res.result == "1: one\n2: two\n"
+
+
+def test_read_file_range_beyond_end_is_clamped(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("one\ntwo\n")
+    res = execute_tool(
+        "read_file", {"path": str(path), "start_line": 2, "end_line": 99}
+    )
+    assert res.result == "2: two\n"
+
+
+def test_read_file_rejects_invalid_range(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("one\ntwo\n")
+    bad = execute_tool("read_file", {"path": str(path), "start_line": 0})
+    assert "start_line must be >= 1" in bad.result
+    bad = execute_tool("read_file", {"path": str(path), "start_line": 2, "end_line": 1})
+    assert "must be >= start_line" in bad.result
+
+
+def test_read_missing_file_reports_error(tmp_path):
+    res = execute_tool("read_file", {"path": str(tmp_path / "nope.txt")})
+    assert res.result.startswith("Error executing read_file:")
+
+
+# --- edit_file -------------------------------------------------------------
+
+
+def test_edit_file_replaces_unique_block(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("alpha\nbeta\ngamma\n")
+    res = execute_tool(
+        "edit_file",
+        {"path": str(path), "old_text": "beta", "new_text": "BETA"},
+    )
+    assert res.result == f"Successfully edited {path}"
+    assert path.read_text() == "alpha\nBETA\ngamma\n"
+
+
+def test_edit_file_not_found_is_error(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("alpha\n")
+    res = execute_tool(
+        "edit_file", {"path": str(path), "old_text": "missing", "new_text": "x"}
+    )
+    assert "old_text not found" in res.result
+    assert path.read_text() == "alpha\n"
+
+
+def test_edit_file_non_unique_match_is_error(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("x\nx\n")
+    res = execute_tool(
+        "edit_file", {"path": str(path), "old_text": "x", "new_text": "y"}
+    )
+    assert "matches 2 locations" in res.result
+    assert path.read_text() == "x\nx\n"
+
+
+def test_edit_file_whitespace_matters(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("a  b\n")
+    res = execute_tool(
+        "edit_file", {"path": str(path), "old_text": "a b", "new_text": "c"}
+    )
+    assert "old_text not found" in res.result
+
+
+# --- multi_edit -------------------------------------------------------------
+
+
+def test_multi_edit_applies_all_edits(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("one\ntwo\nthree\n")
+    res = execute_tool(
+        "multi_edit",
+        {
+            "path": str(path),
+            "edits": [
+                {"old_text": "one", "new_text": "1"},
+                {"old_text": "three", "new_text": "3"},
+            ],
+        },
+    )
+    assert res.result == f"Successfully applied 2 edit(s) to {path}"
+    assert path.read_text() == "1\ntwo\n3\n"
+
+
+def test_multi_edit_edits_are_sequential(tmp_path):
+    # The second edit must see the result of the first one.
+    path = tmp_path / "a.txt"
+    path.write_text("ab\n")
+    res = execute_tool(
+        "multi_edit",
+        {
+            "path": str(path),
+            "edits": [
+                {"old_text": "ab", "new_text": "cb"},
+                {"old_text": "cb", "new_text": "z"},
+            ],
+        },
+    )
+    assert "Successfully applied 2 edit(s)" in res.result
+    assert path.read_text() == "z\n"
+
+
+def test_multi_edit_is_atomic_on_failure(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("keep me\n")
+    res = execute_tool(
+        "multi_edit",
+        {
+            "path": str(path),
+            "edits": [
+                {"old_text": "keep me", "new_text": "changed"},
+                {"old_text": "not present", "new_text": "x"},
+            ],
+        },
+    )
+    assert "old_text not found" in res.result
+    # The file must be untouched because one edit failed.
+    assert path.read_text() == "keep me\n"
+
+
+def test_multi_edit_rejects_empty_edit_list(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("x\n")
+    res = execute_tool("multi_edit", {"path": str(path), "edits": []})
+    assert "at least one edit" in res.result
+    assert path.read_text() == "x\n"
+
+
+# --- execute_tool dispatch --------------------------------------------------
+
+
+def test_unknown_tool_is_reported():
+    res = execute_tool("frobnicate", {})
+    assert res.result == "Unknown tool: frobnicate"
+
+
+def test_missing_shell_argument_is_reported():
+    res = execute_tool("run_shell", {})
+    assert res.result.startswith("Error executing run_shell:")
+
+
+def test_tool_execution_defaults():
+    exec_ = ToolExecution(result="ok")
+    assert exec_.stdout is None
+    assert exec_.stderr is None
+
+
+def test_run_shell_timeout_error_is_reported():
+    # Simulate the subprocess timeout path; the error must be surfaced to
+    # the model instead of crashing the agent.
+    def boom(*args: object, **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(cmd="sleep", timeout=240)
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(subprocess, "run", boom)
+    try:
+        res = execute_tool("run_shell", {"command": "sleep 1000"})
+    finally:
+        mp.undo()
+    assert "Error executing run_shell" in res.result

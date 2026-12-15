@@ -10,8 +10,12 @@ Minimal coding harness.
 - The harness takes a `--prompt` parameter describing the task; if it is
   not given, the agent is asked to implement `task.md`. See README.md.
 - `make check` sets up the dev dependencies (`requirements-dev.txt`) and
-  runs the lint/format/type checks: `ruff check`, `ruff format --check`
-  and `ty check`. Run it (and fix any warnings) before committing.
+  runs the lint/format/type checks and the unit tests: `ruff check`,
+  `ruff format --check`, `ty check` and `pytest tests`. Run it (and fix
+  any warnings) before committing.
+- The unit tests live in `tests/` (pytest); they cover the tool
+  implementations, the CLI prompt/argument handling and the agent's
+  helper/rendering functions (using fake clients, no model needed).
 - The terminal UI uses the `rich` library:
   - Tool executions are shown in a box: stdout in green, stderr in red,
     capped to a maximum of 30 lines (a message reports how many lines

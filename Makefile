@@ -20,8 +20,9 @@ setup-dev: setup
 run: setup
 	./$(VENV_PY) -m coding_harness $(ARGS)
 
-# Set up dev dependencies, then lint, format-check and type-check the code.
+# Set up dev dependencies, then lint, format-check, type-check and test the code.
 check: setup-dev
 	./$(VENV_PY) -m ruff check .
 	./$(VENV_PY) -m ruff format --check .
 	./$(VENV_PY) -m ty check --python ./$(VENV)
+	./$(VENV_PY) -m pytest tests

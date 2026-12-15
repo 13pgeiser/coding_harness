@@ -2,6 +2,7 @@
 
 import subprocess
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass
@@ -19,7 +20,7 @@ class ToolExecution:
 
 
 # 1. Define the tools the agent can use
-tools = [
+tools: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
