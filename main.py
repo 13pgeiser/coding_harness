@@ -118,5 +118,5 @@ if __name__ == "__main__":
 		base_url=sys.argv[1],
 		api_key="ignored-locally",
 	)
-	prompt = f'Current directory: {os.getcwd()}\nRead task.md'
+	prompt = f'Current directory: {os.getcwd()}\nRead AGENTS.md if it exists. Implement task.md'
 	run_agent(client, sys.argv[2], prompt)
