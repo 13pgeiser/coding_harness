@@ -33,6 +33,9 @@ Minimal coding harness.
   - A model request identical to one of the last ten requests, or a model
     output identical to one of the last ten outputs, is refused with a
     clear message, to avoid endless loops.
+- `make mrproper` removes everything that was created (the venv,
+  `__pycache__` directories, `.pytest_cache`, `.ruff_cache`, …), leaving
+  only the files tracked by git.
 - `make check` sets up the dev dependencies (`requirements-dev.txt`) and
   runs the lint/format/type checks and the unit tests: `ruff check`,
   `ruff format --check`, `ty check` and `pytest tests`. Run it (and fix
