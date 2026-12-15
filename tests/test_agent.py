@@ -16,8 +16,10 @@ from coding_harness.agent import (
     DEFAULT_STEP_TIMEOUT,
     MAX_TOOL_LINES,
     RECENT_REQUEST_WINDOW,
+    _stream_completion,
     render_reasoning,
     render_tool_call,
+    render_waiting,
     request_fingerprint,
     resolve_context_limit,
     resolve_model,
@@ -225,6 +227,70 @@ def test_render_tool_call_result_within_limit_is_full():
     result = "\n".join("short lines")
     panel = render_tool_call("read_file", {}, ToolExecution(result=result))
     assert plain(panel.renderable) == result
+
+
+# --- render_waiting (the "waiting for model" spinner) ------------------------
+
+
+def test_render_waiting_mentions_model():
+    status = render_waiting("gpt-x")
+    # The spinner's text is the status message.
+    assert "gpt-x" in plain(status.status)
+
+
+def test_stream_completion_shows_spinner_while_waiting(monkeypatch):
+    """The spinner runs during the request and is stopped afterwards."""
+    calls = []
+
+    class FakeSpinner:
+        def start(self):
+            calls.append("start")
+
+        def stop(self):
+            calls.append("stop")
+
+    monkeypatch.setattr(
+        "coding_harness.agent.render_waiting", lambda model: FakeSpinner()
+    )
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append("create")
+            return iter(())  # the stream ends without producing anything
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+    content, tool_calls, usage = _stream_completion(fake_client, "m", [])
+    assert (content, tool_calls, usage) == ("", [], None)
+    # The spinner is already running when the request is made, and it is
+    # stopped again before returning.
+    assert calls == ["start", "create", "stop"]
+
+
+def test_stream_completion_stops_spinner_on_request_error(monkeypatch):
+    """The spinner is stopped even if the request itself fails."""
+    calls = []
+
+    class FakeSpinner:
+        def start(self):
+            calls.append("start")
+
+        def stop(self):
+            calls.append("stop")
+
+    monkeypatch.setattr(
+        "coding_harness.agent.render_waiting", lambda model: FakeSpinner()
+    )
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            raise ConnectionError("proxy down")
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+    try:
+        _stream_completion(fake_client, "m", [])
+    except ConnectionError:
+        pass
+    assert calls == ["start", "stop"]
 
 
 # --- run_agent loop behaviour (fake client, no model needed) ------------------

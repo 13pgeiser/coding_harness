@@ -32,6 +32,9 @@ Minimal coding harness.
     (`-`/`+` lines with a bit of context).
   - The model's reasoning is streamed live into an orange box while it
     thinks.
+  - A spinner (`Waiting for model …`) is shown while waiting for the
+    model's response; it gives way to the reasoning box as soon as
+    reasoning tokens arrive.
   - Each step is labelled `[Step]` together with the model name, the
     time left of the current step's timeout, and the current context
     usage against the maximum context limit (read from the proxy's

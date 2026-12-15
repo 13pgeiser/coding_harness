@@ -7,6 +7,7 @@ import time
 from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
+from rich.status import Status
 from rich.text import Text
 
 from coding_harness.tools import ToolExecution, execute_tool, tools
@@ -133,57 +134,75 @@ def render_tool_call(name: str, args: dict, execution: ToolExecution) -> Panel:
     return Panel(body, title=title, title_align="left", border_style="white")
 
 
+def render_waiting(model: str) -> Status:
+    """The spinner shown while waiting for the model's response."""
+    return Status(
+        Text(f"Waiting for model {model}…", style="cyan"),
+        console=console,
+        spinner="dots",
+        spinner_style="cyan",
+    )
+
+
 def _stream_completion(client, model, messages):
     """Stream one completion from the model.
 
-    The reasoning is displayed live in an orange box as it flows. Returns
-    ``(content, tool_calls, usage)`` where ``tool_calls`` is a list of
-    dicts with ``id``, ``name`` and ``arguments`` keys.
+    A spinner is shown while waiting for the model to answer; the
+    reasoning is displayed live in an orange box as it flows (replacing
+    the spinner). Returns ``(content, tool_calls, usage)`` where
+    ``tool_calls`` is a list of dicts with ``id``, ``name`` and
+    ``arguments`` keys.
     """
-    stream = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        tools=tools,
-        stream=True,
-        stream_options={"include_usage": True},
-    )
     content_parts = []
     reasoning_parts = []
     tool_calls: dict = {}
     usage = None
+    spinner = render_waiting(model)
+    spinner.start()
     live = None
-    for chunk in stream:
-        if chunk.usage is not None:
-            usage = chunk.usage
-            continue
-        if not chunk.choices:
-            continue
-        delta = chunk.choices[0].delta
-        reasoning = getattr(delta, "reasoning_content", None)
-        if reasoning:
-            reasoning_parts.append(reasoning)
-            if live is None:
-                live = Live(
-                    render_reasoning(""),
-                    console=console,
-                    refresh_per_second=20,
+    try:
+        stream = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            tools=tools,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        for chunk in stream:
+            if chunk.usage is not None:
+                usage = chunk.usage
+                continue
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            reasoning = getattr(delta, "reasoning_content", None)
+            if reasoning:
+                reasoning_parts.append(reasoning)
+                if live is None:
+                    spinner.stop()
+                    live = Live(
+                        render_reasoning(""),
+                        console=console,
+                        refresh_per_second=20,
+                    )
+                    live.start()
+                else:
+                    live.update(render_reasoning("".join(reasoning_parts)))
+            if delta.content:
+                content_parts.append(delta.content)
+            for tc in delta.tool_calls or []:
+                entry = tool_calls.setdefault(
+                    tc.index, {"id": "", "name": "", "arguments": ""}
                 )
-                live.start()
-            else:
-                live.update(render_reasoning("".join(reasoning_parts)))
-        if delta.content:
-            content_parts.append(delta.content)
-        for tc in delta.tool_calls or []:
-            entry = tool_calls.setdefault(
-                tc.index, {"id": "", "name": "", "arguments": ""}
-            )
-            if tc.id:
-                entry["id"] = tc.id
-            if tc.function:
-                if tc.function.name:
-                    entry["name"] = tc.function.name
-                if tc.function.arguments:
-                    entry["arguments"] += tc.function.arguments
+                if tc.id:
+                    entry["id"] = tc.id
+                if tc.function:
+                    if tc.function.name:
+                        entry["name"] = tc.function.name
+                    if tc.function.arguments:
+                        entry["arguments"] += tc.function.arguments
+    finally:
+        spinner.stop()
     if live is not None:
         live.stop()
         if not console.is_terminal:
