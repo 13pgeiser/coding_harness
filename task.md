@@ -1,9 +1,11 @@
-Review the whole application with robustness in mind.
-Improve the robustness overall.
+Live reasoning looks weird.
+When the terminal is full, it looks as if the first line disappears
+to make room for the bottom line to appear at once.
 
-For example, if run_shell reaches timeout, make sure the whole process
-tree created gets killed correctly to avoid having dangling process still
-running in the background.
+The expected behavior is to have the first line disappear at once while
+the bottom line shows each word from the model one by one.
+
+Please have a look.
 
 You may have to update AGENTS.md and README.md
 Once you're done, please commit you changes.
