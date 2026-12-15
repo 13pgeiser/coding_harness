@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import subprocess
@@ -102,7 +103,7 @@ def run_agent(client, model, task: str, max_steps: int = 50):
             print(f"[Step {step+1}] Calling {func_name}({func_args})")
 
             result = execute_tool(func_name, func_args)
-            
+
             # Feed the tool output back into the conversation history
             messages.append({
                 "role": "tool",
@@ -112,11 +113,40 @@ def run_agent(client, model, task: str, max_steps: int = 50):
 
     print("\n[Stopped]: Reached maximum steps.")
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Minimal coding agent harness.")
+    parser.add_argument(
+        "--base-url",
+        default="http://localhost:9931/v1",
+        help="Base URL of the OpenAI-compatible proxy (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Model name to use. If not given, the first model the proxy "
+             "provides is used (falling back to 'local').",
+    )
+    return parser.parse_args()
+
+def resolve_model(client, model):
+    """If no model was given, use the first model the proxy can provide."""
+    if model is not None:
+        return model
+    try:
+        models = client.models.list()
+        if models.data:
+            return models.data[0].id
+    except Exception as e:
+        print(f"Could not list models from proxy ({e}); falling back to 'local'.")
+    return "local"
+
 if __name__ == "__main__":
-	print(f'Usage: {sys.argv[0]} <base url> <model>')
-	client = OpenAI(
-		base_url=sys.argv[1],
-		api_key="ignored-locally",
-	)
-	prompt = f'Current directory: {os.getcwd()}\nRead AGENTS.md if it exists. Implement task.md'
-	run_agent(client, sys.argv[2], prompt)
+    args = parse_args()
+    client = OpenAI(
+        base_url=args.base_url,
+        api_key="ignored-locally",
+    )
+    model = resolve_model(client, args.model)
+    print(f"Using base_url={args.base_url}, model={model}")
+    prompt = f'Current directory: {os.getcwd()}\nRead AGENTS.md if it exists. Implement task.md'
+    run_agent(client, model, prompt)
