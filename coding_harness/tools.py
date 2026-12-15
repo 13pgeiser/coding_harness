@@ -2,7 +2,6 @@
 
 import subprocess
 
-
 # 1. Define the tools the agent can use
 tools = [
     {
@@ -13,7 +12,10 @@ tools = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "The bash command to run"}
+                    "command": {
+                        "type": "string",
+                        "description": "The bash command to run",
+                    }
                 },
                 "required": ["command"],
             },
@@ -41,9 +43,7 @@ tools = [
             "description": "Read the contents of a file.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "File path"}
-                },
+                "properties": {"path": {"type": "string", "description": "File path"}},
                 "required": ["path"],
             },
         },
@@ -56,7 +56,12 @@ def execute_tool(name: str, args: dict) -> str:
     try:
         if name == "run_shell":
             res = subprocess.run(
-                args["command"], shell=True, capture_output=True, text=True, timeout=240
+                args["command"],
+                check=False,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=240,
             )
             return f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         elif name == "write_file":
@@ -67,5 +72,5 @@ def execute_tool(name: str, args: dict) -> str:
             with open(args["path"], "r", encoding="utf-8") as f:
                 return f.read()
         return f"Unknown tool: {name}"
-    except Exception as e:
-        return f"Error executing {name}: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - report any tool failure to the model
+        return f"Error executing {name}: {e!s}"

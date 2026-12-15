@@ -5,7 +5,7 @@ import os
 
 from openai import OpenAI
 
-from coding_harness.agent import run_agent, resolve_model
+from coding_harness.agent import resolve_model, run_agent
 
 
 def parse_args():
@@ -19,7 +19,7 @@ def parse_args():
         "--model",
         default=None,
         help="Model name to use. If not given, the first model the proxy "
-             "provides is used (falling back to 'local').",
+        "provides is used (falling back to 'local').",
     )
     return parser.parse_args()
 
@@ -32,7 +32,7 @@ def main():
     )
     model = resolve_model(client, args.model)
     print(f"Using base_url={args.base_url}, model={model}")
-    prompt = f'Current directory: {os.getcwd()}\nRead AGENTS.md if it exists. Implement task.md'
+    prompt = f"Current directory: {os.getcwd()}\nRead AGENTS.md if it exists. Implement task.md"
     run_agent(client, model, prompt)
 
 
