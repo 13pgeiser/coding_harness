@@ -36,6 +36,9 @@ Minimal coding harness.
 - `make mrproper` removes everything that was created (the venv,
   `__pycache__` directories, `.pytest_cache`, `.ruff_cache`, …), leaving
   only the files tracked by git.
+- `make release` builds a single-file executable with pyinstaller (a dev
+  dependency, in `requirements-dev.txt`); the binary is `dist/coding-harness`.
+- `make install` depends on `release` and copies the executable to `~/bin`.
 - `make check` sets up the dev dependencies (`requirements-dev.txt`) and
   runs the lint/format/type checks and the unit tests: `ruff check`,
   `ruff format --check`, `ty check` and `pytest tests`. Run it (and fix

@@ -13,11 +13,22 @@ timeout), `read_file` (with optional 1-based inclusive line ranges),
 make run            # set up dependencies, then implement task.md
 make run ARGS="--prompt 'Fix the failing tests'"
 make check          # lint, format-check, type-check and run the unit tests
+make release        # build the single-file executable (dist/coding-harness)
+make install        # build the executable and copy it to ~/bin
 make mrproper       # remove the venv, caches and all other generated files
 ```
 
 `make run` creates the virtual environment (via `make setup`) and launches
 the harness with `python -m coding_harness`.
+
+## Single-file executable
+
+`make release` builds a self-contained single-file executable with
+[pyinstaller](https://pyinstaller.org) (a dev dependency, see
+`requirements-dev.txt`): the binary lands in `dist/coding-harness` and runs
+without a Python environment. `make install` builds it (via `release`) and
+copies it to `~/bin/coding-harness`. The binary is built for the platform
+it is built on.
 
 ## Command-line parameters
 
