@@ -4,6 +4,8 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
+from coding_harness.tokens import cap_tool_output
+
 # Lines of context shown around each edit of edit_file/multi_edit in the
 # human-friendly diff; "..." replaces the parts further away.
 EDIT_CONTEXT_LINES = 3
@@ -257,6 +259,12 @@ def _handle_read_file(args: dict) -> str:
 
 
 def execute_tool(name: str, args: dict) -> ToolExecution:
+    """Run one tool and return its outcome.
+
+    The ``result`` (the text fed back to the model) is always capped to
+    ``TOOL_OUTPUT_MAX_TOKEN`` tokens; ``stdout``/``stderr`` keep the raw
+    streams for the terminal UI, which applies its own line cap.
+    """
     try:
         if name == "run_shell":
             res = subprocess.run(
@@ -267,8 +275,9 @@ def execute_tool(name: str, args: dict) -> ToolExecution:
                 text=True,
                 timeout=240,
             )
+            result = f"STDOUT:\n{res.stdout}STDERR:\n{res.stderr}"
             return ToolExecution(
-                result=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+                result=cap_tool_output(result),
                 stdout=res.stdout,
                 stderr=res.stderr,
             )
@@ -277,11 +286,11 @@ def execute_tool(name: str, args: dict) -> ToolExecution:
                 f.write(args["content"])
             return ToolExecution(result=f"Successfully wrote to {args['path']}")
         elif name == "edit_file":
-            return ToolExecution(result=_handle_edit_file(args))
+            return ToolExecution(result=cap_tool_output(_handle_edit_file(args)))
         elif name == "multi_edit":
-            return ToolExecution(result=_handle_multi_edit(args))
+            return ToolExecution(result=cap_tool_output(_handle_multi_edit(args)))
         elif name == "read_file":
-            return ToolExecution(result=_handle_read_file(args))
+            return ToolExecution(result=cap_tool_output(_handle_read_file(args)))
         return ToolExecution(result=f"Unknown tool: {name}")
     except Exception as e:  # noqa: BLE001 - report any tool failure to the model
-        return ToolExecution(result=f"Error executing {name}: {e!s}")
+        return ToolExecution(result=cap_tool_output(f"Error executing {name}: {e!s}"))

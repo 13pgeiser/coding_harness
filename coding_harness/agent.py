@@ -10,6 +10,7 @@ from rich.panel import Panel
 from rich.status import Status
 from rich.text import Text
 
+from coding_harness.tokens import messages_token_estimate
 from coding_harness.tools import ToolExecution, execute_tool, tools
 
 console = Console()
@@ -26,6 +27,15 @@ DEFAULT_STEP_TIMEOUT = 1800.0
 # Number of recent requests kept for duplicate detection: a model request
 # identical to any of the last ones means the agent is stuck in a loop.
 RECENT_REQUEST_WINDOW = 5
+
+# Server-side compaction is triggered once the prompt reaches this
+# fraction of the context limit (0 disables it).
+COMPACT_THRESHOLD_FRACTION = 0.8
+
+# Fallback context limit (tokens) used when neither ``--max-context-length``
+# nor the proxy's ``max_model_len`` gives a value; server-side compaction
+# only runs when a limit is known.
+DEFAULT_CONTEXT_LIMIT = 131_072
 
 
 class StepTimeout(Exception):
@@ -48,22 +58,119 @@ def _truncate_lines(text: str) -> str:
     return f"{visible}\n... ({hidden} more lines hidden)"
 
 
-def resolve_context_limit(client, model):
-    """Find the model's maximum context length via the proxy's OpenAI API.
+def resolve_context_limit(client, model, max_context_length=None):
+    """Find the effective maximum context length in tokens.
 
-    The proxy reports a ``max_model_len`` field for each model; returns
-    ``None`` when it cannot be determined.
+    The proxy reports a ``max_model_len`` field for each model; ``None``
+    is returned when it cannot be determined. ``max_context_length``
+    (e.g. from ``--max-context-length``) can override the value, but the
+    effective limit is always ``min(provided value, model's value)`` when
+    the model reports one.
     """
+    model_limit = None
     try:
         for m in client.models.list().data:
             if m.id == model:
                 extra = m.model_extra or {}
                 limit = extra.get("max_model_len")
                 if limit:
-                    return int(limit)
+                    model_limit = int(limit)
     except Exception as e:  # noqa: BLE001 - any proxy failure just hides the limit
         console.print(f"Could not read context limit from proxy ({e}).")
-    return None
+    if max_context_length and max_context_length > 0:
+        if model_limit is None:
+            return int(max_context_length)
+        return min(int(max_context_length), model_limit)
+    return model_limit
+
+
+def compact_threshold(context_limit) -> int | None:
+    """The token threshold that triggers server-side compaction.
+
+    ``COMPACT_THRESHOLD_FRACTION`` of the effective context limit; the
+    Responses API requires a minimum of 1000 tokens. ``None`` (unknown
+    context limit) disables server-side compaction.
+    """
+    if not context_limit:
+        return None
+    return max(1000, int(context_limit * COMPACT_THRESHOLD_FRACTION))
+
+
+def prune_before_compaction(history):
+    """Drop all history items before the most recent compaction item.
+
+    Server-side compaction replaces everything up to and including the
+    ``compaction`` item, which carries the encrypted compacted state.
+    Returns the tail of ``history`` starting at that item, or ``history``
+    unchanged when it contains no compaction item.
+    """
+    for i in range(len(history) - 1, -1, -1):
+        item = history[i]
+        item_type = (
+            item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+        )
+        if item_type == "compaction":
+            return history[i:]
+    return history
+
+
+def _item_type(item) -> str | None:
+    """The ``type`` of a history item (dict or object), if any."""
+    if isinstance(item, dict):
+        return item.get("type")
+    return getattr(item, "type", None)
+
+
+def to_responses_items(messages) -> list:
+    """Convert a chat message list to Responses API input items.
+
+    Tool results become ``function_call_output`` items keyed by their
+    tool-call id; assistant messages carry their ``function_call`` items
+    so that the outputs can be matched to them.
+    """
+    items: list = []
+    for message in messages:
+        # Compaction items (chat dicts or Responses API objects) pass
+        # through unchanged; they carry the compacted state.
+        item_type = _item_type(message)
+        if item_type == "compaction":
+            items.append(message)
+            continue
+        role = message.get("role")
+        if role == "tool":
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message.get("tool_call_id"),
+                    "output": message.get("content") or "",
+                }
+            )
+            continue
+        content = message.get("content")
+        input_message: dict = {"role": role, "content": content or ""}
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            input_message["tool_calls"] = [
+                {
+                    "type": "function_call",
+                    "call_id": tc["id"],
+                    "name": tc["function"]["name"],
+                    "arguments": tc["function"]["arguments"],
+                }
+                for tc in tool_calls
+            ]
+        items.append(input_message)
+    return items
+
+
+def build_responses_input(messages) -> list:
+    """The input sent for server-side compaction requests.
+
+    Converts the chat history to Responses API items and prunes it to
+    the most recent compaction item (if any), so only the compacted
+    state plus what came after it is sent.
+    """
+    return prune_before_compaction(to_responses_items(messages))
 
 
 def step_header(model, prompt_tokens, context_limit, time_left=None):
@@ -234,11 +341,163 @@ def request_fingerprint(messages) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _server_compaction(client, model, messages, threshold):
+    """Run one server-side compaction pass via the Responses API.
+
+    Sends the (pruned) conversation with ``context_management`` enabled;
+    when the server returns a ``compaction`` item it is appended to the
+    chat history and the history is pruned to it, replacing everything
+    before it. Any proxy failure is reported and leaves the history
+    untouched. Returns ``True`` when a compaction item was produced.
+    """
+    try:
+        response = client.responses.create(
+            model=model,
+            input=build_responses_input(messages),
+            store=False,
+            context_management=[
+                {"type": "compaction", "compact_threshold": threshold},
+            ],
+        )
+    except Exception as e:  # noqa: BLE001 - a failed compaction is not fatal
+        console.print(f"[bold yellow]Server-side compaction failed:[/bold yellow] {e}")
+        return False
+    output_items = list(getattr(response, "output", None) or [])
+    if any(_item_type(item) == "compaction" for item in output_items):
+        messages.extend(output_items)
+        tail = prune_before_compaction(messages)
+        dropped = len(messages) - len(tail)
+        messages[:] = tail
+        console.print(
+            Panel(
+                f"Server-side compaction replaced the first {dropped} history "
+                "item(s) with a compacted state item.",
+                title="[bold yellow]Compacted[/bold yellow]",
+                border_style="yellow",
+            )
+        )
+        return True
+    console.print(
+        "[dim]Server-side compaction did not produce a compaction item; "
+        "the proxy may not support it, so continuing without compaction.[/dim]"
+    )
+    return False
+
+
+def _local_compaction(client, model, messages, keep_last=4):
+    """Fallback compaction for proxies without Responses compaction.
+
+    Summarises the oldest part of the conversation with a plain chat
+    completion and replaces that part with the summary (the system
+    message is always kept). Returns ``True`` when a summary was
+    produced. Any failure leaves the history untouched.
+    """
+    if len(messages) <= keep_last + 2:
+        return False
+    head = messages[:-keep_last]
+    # Never summarise away the system message.
+    if head and head[0].get("role") == "system":
+        head = head[1:]
+    if not head:
+        return False
+    transcript = json.dumps(
+        [{"role": m.get("role"), "content": m.get("content")} for m in head],
+        ensure_ascii=False,
+    )
+    try:
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You compress conversation history for a coding agent. "
+                        "Summarise the transcript concisely but completely: keep "
+                        "all facts, decisions, file names, code snippets and "
+                        "open tasks needed to continue the work. Answer with the "
+                        "summary only."
+                    ),
+                },
+                {"role": "user", "content": transcript},
+            ],
+        )
+    except Exception as e:  # noqa: BLE001 - a failed compaction is not fatal
+        console.print(f"[bold yellow]Local compaction failed:[/bold yellow] {e}")
+        return False
+    summary = (completion.choices[0].message.content or "").strip()
+    if not summary:
+        return False
+    system = messages[:1] if messages[0].get("role") == "system" else []
+    messages[:] = (
+        system
+        + [
+            {
+                "role": "user",
+                "content": "[Compacted conversation summary]\n" + summary,
+            }
+        ]
+        + messages[-keep_last:]
+    )
+    console.print(
+        Panel(
+            "The oldest part of the conversation was replaced with a summary "
+            "(the proxy does not support server-side compaction).",
+            title="[bold yellow]Compacted[/bold yellow]",
+            border_style="yellow",
+        )
+    )
+    return True
+
+
+def maybe_compact(client, model, messages, context_limit, prompt_tokens):
+    """Compact the conversation when it grows past the threshold.
+
+    Uses server-side compaction (the Responses API with
+    ``context_management``) once the context usage reaches
+    ``compact_threshold(context_limit)``; falls back to a local
+    summary-based compaction when the proxy does not support the
+    Responses API. ``prompt_tokens`` is the reported usage of the last
+    request (tiktoken is used as an estimate when it is unavailable).
+    Returns ``True`` when the history was compacted.
+    """
+    threshold = compact_threshold(context_limit)
+    if threshold is None:
+        return False
+    usage = prompt_tokens
+    if usage is None:
+        usage = messages_token_estimate(messages)
+    if usage < threshold:
+        return False
+    if hasattr(client, "responses"):
+        return _server_compaction(client, model, messages, threshold)
+    return _local_compaction(client, model, messages)
+
+
+def _handle_command(command: str, client, model, messages, context_limit) -> bool:
+    """Handle a user command; returns False to keep running, True to quit."""
+    if command in ("/quit", "/exit"):
+        console.print("[bold green][Done][/bold green]")
+        return True
+    if command == "/compact":
+        if maybe_compact(client, model, messages, context_limit, None):
+            console.print("[bold green]Conversation compacted.[/bold green]")
+        else:
+            console.print(
+                "[yellow]Nothing to compact[/yellow] (the conversation is below "
+                "the compaction threshold or compaction is not available)."
+            )
+    else:
+        console.print(f"Unknown command: {command} (try /compact or /quit)")
+    return False
+
+
 def run_agent(
     client,
     model,
     task: str,
     step_timeout: float | None = DEFAULT_STEP_TIMEOUT,
+    max_context_length: int | None = None,
+    stdin=None,
 ):
     """Run the agent loop until the model replies without tool calls.
 
@@ -246,8 +505,15 @@ def run_agent(
     tool executions it triggers) must finish within ``step_timeout``
     seconds, and requests that repeat one of the last ``RECENT_REQUEST_WINDOW``
     requests are refused so the agent cannot loop endlessly.
+
+    When the context usage reaches ``compact_threshold`` of the effective
+    context limit (``min(max_context_length, proxy's max_model_len)``),
+    the conversation is compacted (server-side via the Responses API,
+    falling back to a local summary). ``stdin`` is polled between steps;
+    the commands ``/compact`` (manual compaction) and ``/quit`` end or
+    compact the run.
     """
-    context_limit = resolve_context_limit(client, model)
+    context_limit = resolve_context_limit(client, model, max_context_length)
     messages = [
         {
             "role": "system",
@@ -259,6 +525,14 @@ def run_agent(
     recent_fingerprints: list[str] = []
 
     while True:
+        # Poll for user commands between steps (e.g. /compact).
+        if stdin is not None and not stdin.closed:
+            line = stdin.readline()
+            if line and _handle_command(
+                line.strip(), client, model, messages, context_limit
+            ):
+                return
+
         step_start = time.monotonic()
 
         def _remaining(_start=step_start) -> float | None:
@@ -339,6 +613,9 @@ def run_agent(
                     "content": execution.result,
                 }
             )
+
+        # Compact the conversation when the context grows too large.
+        maybe_compact(client, model, messages, context_limit, prompt_tokens)
 
 
 def resolve_model(client, model):

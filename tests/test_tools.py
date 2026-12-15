@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+import coding_harness.tools as tools_mod
 from coding_harness.tools import ToolExecution, execute_tool, tools
 
 # --- Tool definitions ------------------------------------------------------
@@ -51,6 +52,8 @@ def test_run_shell_reports_stdout_and_stderr_sections():
     res = execute_tool("run_shell", {"command": "echo out; echo err >&2"})
     assert res.result.startswith("STDOUT:\nout\n")
     assert "STDERR:\nerr\n" in res.result
+    # No stray blank line between the sections.
+    assert "out\nSTDERR:" in res.result
 
 
 def test_run_shell_uses_shell():
@@ -276,3 +279,49 @@ def test_run_shell_timeout_error_is_reported():
     finally:
         mp.undo()
     assert "Error executing run_shell" in res.result
+
+
+# --- output capping (TOOL_OUTPUT_MAX_TOKEN) -----------------------------------
+
+
+def test_read_file_result_is_capped(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools_mod, "cap_tool_output", lambda text: "CAPPED")
+    path = tmp_path / "big.txt"
+    path.write_text("x" * 1000)
+    res = execute_tool("read_file", {"path": str(path)})
+    assert res.result == "CAPPED"
+
+
+def test_run_shell_result_is_capped():
+    # A huge stdout must be capped in the result fed to the model, while
+    # stdout/stderr keep the raw streams for the UI.
+    command = "python3 -c \"print('a' * 100000)\""
+    original = tools_mod.cap_tool_output
+    tools_mod.cap_tool_output = lambda text: "CAPPED"  # ty: ignore[invalid-assignment]
+    try:
+        res = execute_tool("run_shell", {"command": command})
+    finally:
+        tools_mod.cap_tool_output = original
+    assert res.result == "CAPPED"
+    assert res.stdout is not None and len(res.stdout) > 1000
+
+
+def test_edit_file_result_is_capped(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools_mod, "cap_tool_output", lambda text: "CAPPED")
+    path = tmp_path / "a.txt"
+    path.write_text("alpha\n")
+    res = execute_tool(
+        "edit_file", {"path": str(path), "old_text": "alpha", "new_text": "beta"}
+    )
+    assert res.result == "CAPPED"
+
+
+def test_error_results_are_capped(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools_mod, "cap_tool_output", lambda text: "CAPPED")
+    res = execute_tool("read_file", {"path": str(tmp_path / "missing.txt")})
+    assert res.result == "CAPPED"
+
+
+def test_write_file_result_is_short(tmp_path):
+    res = execute_tool("write_file", {"path": str(tmp_path / "a.txt"), "content": "hi"})
+    assert res.result == f"Successfully wrote to {tmp_path / 'a.txt'}"

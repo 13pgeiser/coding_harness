@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import sys
 
 from openai import OpenAI
 
@@ -59,6 +60,13 @@ def parse_args():
         "request plus its tool executions), valid for all steps. Use 0 to "
         "disable it (default: %(default)g).",
     )
+    parser.add_argument(
+        "--max-context-length",
+        type=int,
+        default=None,
+        help="Override the maximum context length in tokens. The effective "
+        "limit is min(this value, the model's max_model_len from the proxy).",
+    )
     return parser.parse_args()
 
 
@@ -75,6 +83,8 @@ def main():
         model,
         build_prompt(model, args.prompt),
         step_timeout=args.step_timeout or None,
+        max_context_length=args.max_context_length,
+        stdin=sys.stdin,
     )
 
 

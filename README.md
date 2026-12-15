@@ -26,6 +26,7 @@ the harness with `python -m coding_harness`.
 | `--model`       | first model from the proxy  | Model name to use. If not given, the first model the proxy provides is used (falling back to `local`). |
 | `--prompt`      | `Implement task.md.`        | Prompt describing the task. If not given, the agent is asked to implement `task.md`.             |
 | `--step-timeout`| `1800`                      | Wall-clock timeout in seconds for a single step (one model request plus its tool executions), valid for all steps. `0` disables it. |
+| `--max-context-length` | the model's `max_model_len` | Override of the maximum context length in tokens; the effective limit is `min(this value, the model's value)`. |
 
 There is no limit on the number of steps. Instead, each step must finish
 within the step timeout (`--step-timeout`, default 1800 s), and a model
@@ -36,3 +37,28 @@ The prompt sent to the model always begins by identifying the agent (the
 resolved model), its supported tools and the current directory, and instructs
 the agent to read `AGENTS.md` if it exists; the task from `--prompt` (or the
 default `task.md` task) follows.
+
+## Context compaction
+
+The conversation is kept within the context limit automatically:
+
+- The effective maximum context length is
+  `min(--max-context-length, the proxy's max_model_len)`; when neither is
+  available, the limit is unknown and compaction is skipped.
+- Once the context usage reaches 80 % of that limit, **server-side
+  compaction** runs: the conversation is sent to the Responses API with
+  `context_management=[{"type": "compaction", "compact_threshold": ...}]`,
+  and the returned `compaction` item replaces everything before it in the
+  local history. If the proxy does not support this, the agent falls back
+  to a **local compaction** that summarises the oldest part of the
+  conversation (the system message is always kept).
+- Every tool result fed to the model is capped to `TOOL_OUTPUT_MAX_TOKEN`
+  tokens (16384) so no single output can blow up the context.
+
+While the agent runs, you can type commands on stdin (they are processed
+between steps):
+
+| Command   | Description                                              |
+| --------- | -------------------------------------------------------- |
+| `/compact`| Manually compact the conversation (same rules as above). |
+| `/quit`   | End the run after the current step.                      |

@@ -43,6 +43,7 @@ def test_parse_args_defaults(monkeypatch):
     assert args.model is None
     assert args.prompt is None
     assert args.step_timeout == 1800.0
+    assert args.max_context_length is None
 
 
 def test_parse_args_explicit(monkeypatch):
@@ -58,6 +59,8 @@ def test_parse_args_explicit(monkeypatch):
             "p",
             "--step-timeout",
             "60",
+            "--max-context-length",
+            "32768",
         ],
     )
     args = cli.parse_args()
@@ -65,3 +68,4 @@ def test_parse_args_explicit(monkeypatch):
     assert args.model == "m"
     assert args.prompt == "p"
     assert args.step_timeout == 60.0
+    assert args.max_context_length == 32768

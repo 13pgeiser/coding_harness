@@ -13,10 +13,18 @@ from rich.console import Console
 from rich.text import Text
 
 from coding_harness.agent import (
+    COMPACT_THRESHOLD_FRACTION,
     DEFAULT_STEP_TIMEOUT,
     MAX_TOOL_LINES,
     RECENT_REQUEST_WINDOW,
+    _handle_command,
+    _local_compaction,
+    _server_compaction,
     _stream_completion,
+    build_responses_input,
+    compact_threshold,
+    maybe_compact,
+    prune_before_compaction,
     render_reasoning,
     render_tool_call,
     render_waiting,
@@ -25,6 +33,7 @@ from coding_harness.agent import (
     resolve_model,
     run_agent,
     step_header,
+    to_responses_items,
 )
 from coding_harness.tools import ToolExecution
 
@@ -37,9 +46,43 @@ class FakeModels:
         return SimpleNamespace(data=self.data)
 
 
+class FakeResponses:
+    """A fake ``client.responses`` recording every create() call."""
+
+    def __init__(self, output=None, error=None):
+        self.output = output if output is not None else []
+        self.error = error
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error:
+            raise self.error
+        return SimpleNamespace(output=self.output)
+
+
+def _chat_only_client(data, summary="summary text"):
+    """A fake client with only ``chat.completions`` (no Responses API)."""
+    client = SimpleNamespace(models=FakeModels(data))
+    chat_calls = []
+
+    class Completions:
+        def create(self, **kwargs):
+            chat_calls.append(kwargs)
+            message = SimpleNamespace(content=summary)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client.chat = SimpleNamespace(completions=Completions())
+    client.chat_calls = chat_calls
+    return client
+
+
 class FakeClient:
-    def __init__(self, data):
+    def __init__(self, data, responses=None):
         self.models = FakeModels(data)
+        # Optional fake ``client.responses`` (the Responses API), used by
+        # the compaction tests.
+        self.responses = responses if responses is not None else FakeResponses()
 
 
 def model(id_, max_model_len=None):
@@ -387,3 +430,502 @@ def test_run_agent_step_timeout_stops_long_steps(capsys, monkeypatch):
     assert "timed out" in out
     # The tool was never executed because the step had already expired.
     assert "ran " not in out
+
+
+# --- context-limit resolution with --max-context-length -----------------------
+
+
+def test_resolve_context_limit_override_alone():
+    client = FakeClient([model("mine", 32768)])
+    assert resolve_context_limit(client, "mine", 8192) == 8192
+
+
+def test_resolve_context_limit_is_min_of_both():
+    # The override can never exceed the model's own limit.
+    client = FakeClient([model("mine", 32768)])
+    assert resolve_context_limit(client, "mine", 999_999) == 32768
+
+
+def test_resolve_context_limit_override_when_model_has_none():
+    client = FakeClient([model("mine")])
+    assert resolve_context_limit(client, "mine", 4096) == 4096
+
+
+def test_resolve_context_limit_invalid_override_ignored():
+    client = FakeClient([model("mine", 32768)])
+    assert resolve_context_limit(client, "mine", 0) == 32768
+    assert resolve_context_limit(client, "mine", None) == 32768
+
+
+# --- compact_threshold ---------------------------------------------------------
+
+
+def test_compact_threshold_is_80_percent():
+    assert compact_threshold(100_000) == 80_000
+    assert COMPACT_THRESHOLD_FRACTION == 0.8
+
+
+def test_compact_threshold_has_a_minimum_of_1000():
+    # The Responses API requires compact_threshold >= 1000.
+    assert compact_threshold(500) == 1000
+
+
+def test_compact_threshold_without_context_limit():
+    assert compact_threshold(None) is None
+    assert compact_threshold(0) is None
+
+
+# --- prune_before_compaction ----------------------------------------------------
+
+
+def test_prune_drops_items_before_compaction():
+    history = [
+        {"role": "user", "content": "old"},
+        {"role": "assistant", "content": "older"},
+        {"type": "compaction", "encrypted_content": "blob"},
+        {"role": "user", "content": "new"},
+    ]
+    assert prune_before_compaction(history) == history[2:]
+
+
+def test_prune_keeps_history_without_compaction_item():
+    history = [{"role": "user", "content": "a"}, {"role": "user", "content": "b"}]
+    assert prune_before_compaction(history) == history
+
+
+def test_prune_uses_the_most_recent_compaction_item():
+    history = [
+        {"type": "compaction", "id": "c1"},
+        {"role": "user", "content": "mid"},
+        {"type": "compaction", "id": "c2"},
+        {"role": "user", "content": "end"},
+    ]
+    assert prune_before_compaction(history) == history[2:]
+
+
+def test_prune_supports_object_items():
+    class Item:
+        def __init__(self, type_, content=""):
+            self.type = type_
+            self.content = content
+
+    history = [Item("message", "old"), Item("compaction"), Item("message", "new")]
+    assert prune_before_compaction(history) == history[1:]
+
+
+def test_prune_empty_history():
+    assert prune_before_compaction([]) == []
+
+
+# --- to_responses_items / build_responses_input --------------------------------
+
+
+def test_to_responses_items_basic_roles():
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+    ]
+    assert to_responses_items(messages) == [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+    ]
+
+
+def test_to_responses_items_tool_flow():
+    messages = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "a"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-1", "content": "file contents"},
+    ]
+    items = to_responses_items(messages)
+    assert items[0]["tool_calls"][0]["call_id"] == "call-1"
+    assert items[1] == {
+        "type": "function_call_output",
+        "call_id": "call-1",
+        "output": "file contents",
+    }
+
+
+def test_to_responses_items_none_content_becomes_empty_string():
+    assert to_responses_items([{"role": "assistant", "content": None}]) == [
+        {"role": "assistant", "content": ""}
+    ]
+
+
+def test_build_responses_input_prunes_to_compaction_item():
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "old"},
+        {"type": "compaction", "id": "c1"},
+        {"role": "user", "content": "new"},
+    ]
+    assert build_responses_input(messages) == [
+        {"type": "compaction", "id": "c1"},
+        {"role": "user", "content": "new"},
+    ]
+
+
+def test_build_responses_input_without_compaction_item():
+    messages = [{"role": "user", "content": "hello"}]
+    assert build_responses_input(messages) == [{"role": "user", "content": "hello"}]
+
+
+# --- fake clients for the compaction paths -------------------------------------
+
+
+# --- maybe_compact ----------------------------------------------------------------
+
+
+def test_maybe_compact_below_threshold_does_nothing():
+    client = SimpleNamespace(responses=FakeResponses())
+    messages = [{"role": "user", "content": "hi"}]
+    assert maybe_compact(client, "m", messages, 100_000, 1000) is False
+
+
+def test_maybe_compact_without_context_limit_does_nothing():
+    client = SimpleNamespace(responses=FakeResponses())
+    messages = [{"role": "user", "content": "hi"}]
+    assert maybe_compact(client, "m", messages, None, 10**9) is False
+
+
+def test_maybe_compact_uses_token_estimate_without_usage():
+    client = SimpleNamespace(responses=FakeResponses())
+    messages = [{"role": "user", "content": "x" * 100_000}]
+    # No usage reported: the tiktoken estimate of the (large) history must
+    # trigger the compaction request (threshold 1000, the minimum).
+    assert maybe_compact(client, "m", messages, 1000, None) is False
+    assert len(client.responses.calls) == 1
+    assert (
+        client.responses.calls[0]["context_management"][0]["compact_threshold"] == 1000
+    )
+
+
+# --- _server_compaction -------------------------------------------------------------
+
+
+def test_server_compaction_appends_and_prunes(capsys):
+    compaction = {"type": "compaction", "encrypted_content": "blob"}
+    client = SimpleNamespace(responses=FakeResponses(output=[compaction]))
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "old"},
+        {"role": "assistant", "content": "older"},
+    ]
+    assert _server_compaction(client, "m", messages, 800) is True
+    assert messages == [compaction]
+    call = client.responses.calls[0]
+    assert call["model"] == "m"
+    assert call["store"] is False
+    assert call["context_management"] == [
+        {"type": "compaction", "compact_threshold": 800}
+    ]
+    assert "Compacted" in capsys.readouterr().out
+
+
+def test_server_compaction_sends_pruned_input(capsys):
+    compaction = {"type": "compaction", "id": "c1"}
+    client = SimpleNamespace(responses=FakeResponses(output=[compaction]))
+    messages = [
+        {"role": "user", "content": "first"},
+        {"type": "compaction", "id": "old"},
+        {"role": "user", "content": "second"},
+    ]
+    assert _server_compaction(client, "m", messages, 800) is True
+    # The request input starts at the existing compaction item ...
+    assert client.responses.calls[0]["input"][0] == {"type": "compaction", "id": "old"}
+    # ... and afterwards the history is pruned to the new compaction item,
+    # which replaces the old one together with everything before it.
+    assert messages == [compaction]
+
+
+def test_server_compaction_keeps_history_without_compaction_item(capsys):
+    client = SimpleNamespace(
+        responses=FakeResponses(output=[{"role": "assistant", "content": "x"}])
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    assert _server_compaction(client, "m", messages, 800) is False
+    assert messages == [{"role": "user", "content": "hi"}]
+    out = capsys.readouterr().out
+    assert "may not support" in " ".join(out.split())
+
+
+def test_server_compaction_reports_api_errors(capsys):
+    client = SimpleNamespace(
+        responses=FakeResponses(error=ConnectionError("proxy down"))
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    assert _server_compaction(client, "m", messages, 800) is False
+    assert messages == [{"role": "user", "content": "hi"}]
+    assert "failed" in capsys.readouterr().out
+
+
+def test_server_compaction_handles_object_output_items(capsys):
+    class CompactionItem:
+        type = "compaction"
+
+    client = SimpleNamespace(responses=FakeResponses(output=[CompactionItem()]))
+    messages = [
+        {"role": "user", "content": "old"},
+        {"role": "assistant", "content": "older"},
+    ]
+    assert _server_compaction(client, "m", messages, 800) is True
+    assert len(messages) == 1
+    assert getattr(messages[0], "type", None) == "compaction"
+
+
+# --- _local_compaction ---------------------------------------------------------------
+
+
+def test_local_compaction_replaces_old_history_with_summary():
+    client = _chat_only_client([], summary="THE SUMMARY")
+    messages = [
+        {"role": "system", "content": "sys"},
+        *({"role": "user", "content": str(i)} for i in range(8)),
+    ]
+    assert _local_compaction(client, "m", messages) is True
+    assert messages[0] == {"role": "system", "content": "sys"}
+    assert messages[1]["role"] == "user"
+    assert "THE SUMMARY" in messages[1]["content"]
+    # system + summary + keep_last (4) messages.
+    assert len(messages) == 6
+    # The newest messages are preserved verbatim.
+    assert messages[-2:] == [
+        {"role": "user", "content": "6"},
+        {"role": "user", "content": "7"},
+    ]
+
+
+def test_local_compaction_keeps_system_message():
+    client = _chat_only_client([], summary="S")
+    messages = [
+        {"role": "system", "content": "sys"},
+        *({"role": "user", "content": str(i)} for i in range(8)),
+    ]
+    assert _local_compaction(client, "m", messages) is True
+    assert messages[0]["role"] == "system"
+
+
+def test_local_compaction_without_system_message():
+    client = _chat_only_client([], summary="S")
+    messages = [{"role": "user", "content": str(i)} for i in range(10)]
+    assert _local_compaction(client, "m", messages) is True
+    assert messages[0]["role"] == "user"
+    assert "S" in messages[0]["content"]
+
+
+def test_local_compaction_short_history_is_untouched():
+    client = _chat_only_client([])
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
+    assert _local_compaction(client, "m", messages) is False
+    assert messages == [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hi"},
+    ]
+    assert client.chat_calls == []
+
+
+def test_local_compaction_reports_api_errors(capsys):
+    class BrokenCompletions:
+        def create(self, **kwargs):
+            raise ConnectionError("down")
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=BrokenCompletions()))
+    messages = [{"role": "user", "content": str(i)} for i in range(10)]
+    assert _local_compaction(client, "m", messages) is False
+    assert "failed" in capsys.readouterr().out
+
+
+def test_local_compaction_empty_summary_is_ignored():
+    client = _chat_only_client([], summary="   ")
+    messages = [{"role": "user", "content": str(i)} for i in range(10)]
+    assert _local_compaction(client, "m", messages) is False
+
+
+# --- maybe_compact dispatch -----------------------------------------------------------
+
+
+def test_maybe_compact_prefers_server_side():
+    client = SimpleNamespace(
+        responses=FakeResponses(output=[{"type": "compaction"}]),
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    assert maybe_compact(client, "m", messages, 1000, 1000) is True
+    assert len(client.responses.calls) == 1
+
+
+def test_maybe_compact_falls_back_to_local_without_responses_api():
+    client = _chat_only_client([], summary="LOCAL SUMMARY")
+    messages = [
+        {"role": "system", "content": "sys"},
+        *({"role": "user", "content": str(i)} for i in range(8)),
+    ]
+    assert maybe_compact(client, "m", messages, 1000, 1000) is True
+    assert "LOCAL SUMMARY" in messages[1]["content"]
+
+
+def test_maybe_compact_estimate_triggers_when_no_usage():
+    client = SimpleNamespace(responses=FakeResponses())
+    messages = [{"role": "user", "content": "x" * 100_000}]
+    # No prompt_tokens given: the tiktoken estimate must be used, and a
+    # tiny threshold must trigger the compaction request.
+    assert maybe_compact(client, "m", messages, 10, None) is False
+    assert len(client.responses.calls) == 1
+
+
+# --- /compact command -------------------------------------------------------------------
+
+
+def test_handle_command_compact_compacts(capsys):
+    client = SimpleNamespace(
+        responses=FakeResponses(output=[{"type": "compaction"}]),
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    # Context limit 1250 -> threshold 1000; a huge history estimate
+    # triggers the compaction.
+    import coding_harness.agent as agent_mod
+
+    original = agent_mod.messages_token_estimate
+
+    def huge_estimate(messages) -> int:
+        return 10**9
+
+    agent_mod.messages_token_estimate = huge_estimate  # ty: ignore[invalid-assignment]
+    try:
+        assert _handle_command("/compact", client, "m", messages, 1250) is False
+    finally:
+        agent_mod.messages_token_estimate = original
+    assert "compacted" in capsys.readouterr().out.lower()
+
+
+def test_handle_command_compact_when_nothing_to_do(capsys):
+    client = SimpleNamespace(responses=FakeResponses())
+    messages = [{"role": "user", "content": "hi"}]
+    # Threshold 1000 with 1 token of usage: nothing happens.
+    assert _handle_command("/compact", client, "m", messages, 1000) is False
+    out = capsys.readouterr().out
+    assert "Nothing to compact" in out
+    assert client.responses.calls == []
+
+
+def test_handle_command_quit(capsys):
+    client = SimpleNamespace(responses=FakeResponses())
+    assert _handle_command("/quit", client, "m", [], 1000) is True
+    assert "Done" in capsys.readouterr().out
+
+
+def test_handle_command_exit(capsys):
+    client = SimpleNamespace(responses=FakeResponses())
+    assert _handle_command("/exit", client, "m", [], 1000) is True
+
+
+def test_handle_command_unknown(capsys):
+    client = SimpleNamespace(responses=FakeResponses())
+    assert _handle_command("/frobnicate", client, "m", [], 1000) is False
+    assert "Unknown command" in capsys.readouterr().out
+
+
+# --- run_agent integration with compaction ------------------------------------------------
+
+
+def test_run_agent_compacts_when_context_fills_up(capsys, monkeypatch):
+    monkeypatch.setattr(
+        "coding_harness.agent._stream_completion",
+        _stream_returning(
+            ("working", [_tool_call("read_file")]),
+            ("all done", []),
+        ),
+    )
+    monkeypatch.setattr(
+        "coding_harness.agent.execute_tool",
+        lambda name, args: ToolExecution(result="x"),
+    )
+
+    # Every request reports a huge prompt usage; with a small context
+    # limit the threshold is exceeded and compaction must run.
+    def stream_with_usage(client, model, messages):
+        class Usage:
+            prompt_tokens = 100_000
+
+        content, tool_calls, _ = _stream_returning(
+            ("working", [_tool_call("read_file")]),
+            ("all done", []),
+        )(client, model, messages)
+        return content, tool_calls, Usage()
+
+    monkeypatch.setattr("coding_harness.agent._stream_completion", stream_with_usage)
+    compaction = {"type": "compaction", "encrypted_content": "blob"}
+    client = FakeClient(
+        [model("m", 100_000)], responses=FakeResponses(output=[compaction])
+    )
+    run_agent(client, "m", "task", max_context_length=100_000)
+    out = capsys.readouterr().out
+    assert "Compacted" in out
+    # The compaction request carried the 80% threshold of the limit.
+    assert (
+        client.responses.calls[0]["context_management"][0]["compact_threshold"]
+        == 80_000
+    )
+
+
+def test_run_agent_does_not_compact_below_threshold(capsys, monkeypatch):
+    monkeypatch.setattr(
+        "coding_harness.agent._stream_completion",
+        _stream_returning(("all done", [])),
+    )
+    client = FakeClient([model("m", 1_000_000)], responses=FakeResponses())
+    run_agent(client, "m", "task", max_context_length=1_000_000)
+    assert "Compacted" not in capsys.readouterr().out
+    assert client.responses.calls == []
+
+
+def test_run_agent_compact_command_via_stdin(capsys, monkeypatch):
+    import io
+
+    # The first stdin line triggers /compact (which compacts because the
+    # fake client reports a compaction item and usage is unknown -> the
+    # estimate is used with a threshold of 1000... make it certain).
+    stdin = io.StringIO("/compact\n")
+    monkeypatch.setattr(
+        "coding_harness.agent._stream_completion",
+        _stream_returning(("all done", [])),
+    )
+    monkeypatch.setattr(
+        "coding_harness.agent.messages_token_estimate", lambda messages: 10**9
+    )
+    client = FakeClient(
+        [model("m", 10_000)],
+        responses=FakeResponses(output=[{"type": "compaction"}]),
+    )
+    run_agent(client, "m", "task", stdin=stdin)
+    out = capsys.readouterr().out
+    assert "Conversation compacted" in out
+    assert "Done" in out
+
+
+def test_run_agent_quit_command_via_stdin(capsys, monkeypatch):
+    import io
+
+    stdin = io.StringIO("/quit\n")
+    called = []
+
+    def stream(client, model, messages):
+        called.append(1)
+        return "", [], None
+
+    monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
+    client = FakeClient([model("m")])
+    run_agent(client, "m", "task", stdin=stdin)
+    # The /quit command is handled before the first model request.
+    assert called == []
+    assert "Done" in capsys.readouterr().out

@@ -9,6 +9,17 @@ Minimal coding harness.
   requirements.
 - The harness takes a `--prompt` parameter describing the task; if it is
   not given, the agent is asked to implement `task.md`. See README.md.
+- Context compaction keeps the conversation within the context limit:
+  - The effective maximum context length is
+    `min(--max-context-length, the proxy's max_model_len)`; if neither is
+    available the limit is unknown and compaction is skipped.
+  - Server-side compaction (the Responses API with `context_management`)
+    runs once the context usage reaches `COMPACT_THRESHOLD_FRACTION`
+    (80 %) of the limit; the history is then pruned to the most recent
+    `compaction` item (`prune_before_compaction`). If the proxy does not
+    support it, the agent falls back to a local summary-based compaction.
+  - The `/compact` command (typed on stdin between steps) triggers a
+    manual compaction; `/quit` ends the run.
 - There is no step limit. Instead:
   - Each step (one model request plus its tool executions) must finish
     within a step timeout, configurable with `--step-timeout`
@@ -40,7 +51,9 @@ Minimal coding harness.
     usage against the maximum context limit (read from the proxy's
     OpenAI-compatible `/models` API, `max_model_len` field).
 - The package contains the tools: run_shell, read_file, write_file,
-  edit_file and multi_edit.
+  edit_file and multi_edit. Every tool result fed back to the model is
+  capped to `TOOL_OUTPUT_MAX_TOKEN` tokens (16384; see
+  `coding_harness.tokens`, which integrates tiktoken).
   - `read_file` accepts an optional `start_line`/`end_line` range
     (1-based, inclusive); when a range is given, each line is prefixed
     with its line number.
