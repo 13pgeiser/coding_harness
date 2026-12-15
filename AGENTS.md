@@ -2,8 +2,9 @@
 
 Minimal coding harness.
 
-- The code lives in the `coding_harness` package; `make run` sets up
-  dependencies and launches it with `python -m coding_harness`.
+- The code lives in the `coding_harness` package
+- `make run` sets up dependencies and launches it
+   with `python -m coding_harness`.
 - `make setup` creates the venv (if it does not exist) and installs
   requirements.
 - `make check` sets up the dev dependencies (`requirements-dev.txt`) and
@@ -18,5 +19,4 @@ Minimal coding harness.
   - `multi_edit` applies several such replacements to one file
     atomically: the file is only written if all edits succeed.
 
-When commiting yourself, add "Co-authored-by: Model: / Agent"
-with your identity.
+When commiting yourself, add "Co-authored-by: Model: / Agent" with your identity.
