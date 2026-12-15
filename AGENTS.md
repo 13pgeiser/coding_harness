@@ -30,8 +30,9 @@ Minimal coding harness.
   - Each step (one model request plus its tool executions) must finish
     within a step timeout, configurable with `--step-timeout`
     (default 1800 s; `0` disables the timeout).
-  - A model request identical to one of the last five requests is
-    refused with a clear message, to avoid endless loops.
+  - A model request identical to one of the last ten requests, or a model
+    output identical to one of the last ten outputs, is refused with a
+    clear message, to avoid endless loops.
 - `make check` sets up the dev dependencies (`requirements-dev.txt`) and
   runs the lint/format/type checks and the unit tests: `ruff check`,
   `ruff format --check`, `ty check` and `pytest tests`. Run it (and fix

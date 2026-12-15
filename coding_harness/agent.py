@@ -39,9 +39,12 @@ REASONING_MAX_CHARS = 4000
 DIFF_REMOVE_STYLE = "white on #7f1d1d"
 DIFF_ADD_STYLE = "white on #14532d"
 
-# Number of recent requests kept for duplicate detection: a model request
-# identical to any of the last ones means the agent is stuck in a loop.
-RECENT_REQUEST_WINDOW = 5
+# Number of recent requests (and outputs) kept for duplicate detection: a
+# model request or a model output identical to any of the last ones means
+# the agent is stuck in a loop. A window of 5 is too small: a model cycling
+# through six or seven alternating steps would slip past it, so the window
+# covers the last 10 requests/outputs instead.
+RECENT_REQUEST_WINDOW = 10
 
 # Server-side compaction is triggered once the prompt reaches this
 # fraction of the context limit (0 disables it).
@@ -454,6 +457,25 @@ def request_fingerprint(messages) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def output_fingerprint(content: str, tool_calls: list) -> str:
+    """A stable hash of a model response for duplicate detection.
+
+    Serialises the response content and the requested tool calls
+    (names and arguments) deterministically and hashes them, so two
+    model outputs can be compared for exact equality. Reasoning is
+    deliberately excluded: it is ephemeral stream metadata, not the
+    result the agent acts on.
+    """
+    payload = json.dumps(
+        {"content": content or "", "tool_calls": tool_calls or []},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _server_compaction(client, model, messages, threshold):
     """Run one server-side compaction pass via the Responses API.
 
@@ -664,8 +686,11 @@ def run_agent(
 
     There is no step limit; instead each step (one model request plus the
     tool executions it triggers) must finish within ``step_timeout``
-    seconds, and requests that repeat one of the last ``RECENT_REQUEST_WINDOW``
-    requests are refused so the agent cannot loop endlessly.
+    seconds. Both the requests and the model outputs are verified
+    against the history: a request identical to one of the last
+    ``RECENT_REQUEST_WINDOW`` requests, or a model output identical to
+    one of the last ``RECENT_REQUEST_WINDOW`` outputs, is refused so the
+    agent cannot loop endlessly.
 
     When the context usage reaches ``compact_threshold`` of the effective
     context limit (``min(max_context_length, proxy's max_model_len)``),
@@ -691,6 +716,7 @@ def run_agent(
     prompt_tokens = None
     step = 0
     recent_fingerprints: list[str] = []
+    recent_output_fingerprints: list[str] = []
     # Whether the user should be prompted for input before the next step.
     # In interactive mode this starts true when no task was given, so the
     # session begins by asking what to do.
@@ -742,6 +768,25 @@ def run_agent(
         content, tool_calls, usage = _stream_completion(
             client, model, messages, step_timeout=step_timeout
         )
+
+        # History verification of the model output: refuse outputs that
+        # repeat one of the recent ones (the request itself may differ,
+        # e.g. because a tool result was appended, yet the model still
+        # produces the same answer, which means it is stuck).
+        output_fp = output_fingerprint(content, tool_calls)
+        if output_fp in recent_output_fingerprints:
+            console.print(
+                Panel(
+                    "[bold red]Refused:[/bold red] the model's output is identical "
+                    "to one of its last "
+                    f"{RECENT_REQUEST_WINDOW} outputs. The agent appears to be stuck "
+                    "in a loop, so the run was stopped to avoid endless repetition.",
+                    title="Duplicate output",
+                    border_style="red",
+                )
+            )
+            return
+
         if usage is not None:
             prompt_tokens = usage.prompt_tokens
 
@@ -760,10 +805,13 @@ def run_agent(
             ]
         messages.append(assistant_msg)
 
-        # Remember this request (the state it was sent from) for duplicate
-        # detection, keeping only the most recent window of them.
+        # Remember this request (the state it was sent from) and this
+        # output for duplicate detection, keeping only the most recent
+        # window of them.
         recent_fingerprints.append(fingerprint)
         del recent_fingerprints[:-RECENT_REQUEST_WINDOW]
+        recent_output_fingerprints.append(output_fp)
+        del recent_output_fingerprints[:-RECENT_REQUEST_WINDOW]
 
         # If the model didn't call a tool, this turn is finished. Non-
         # interactive runs end here; interactive ones wait for the user.

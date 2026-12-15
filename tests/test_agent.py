@@ -26,6 +26,7 @@ from coding_harness.agent import (
     build_responses_input,
     compact_threshold,
     maybe_compact,
+    output_fingerprint,
     prune_before_compaction,
     render_reasoning,
     render_tool_call,
@@ -212,8 +213,31 @@ def test_fingerprint_differs_for_different_requests():
     assert request_fingerprint(a) != request_fingerprint(b)
 
 
-def test_recent_request_window_is_five():
-    assert RECENT_REQUEST_WINDOW == 5
+# --- output_fingerprint -------------------------------------------------------
+
+
+def test_output_fingerprint_identical_for_identical_outputs():
+    calls = [{"id": "1", "name": "read_file", "arguments": "{}"}]
+    assert output_fingerprint("hi", calls) == output_fingerprint("hi", list(calls))
+
+
+def test_output_fingerprint_ignores_key_order():
+    a = [{"id": "1", "name": "read_file", "arguments": "{}"}]
+    b = [{"arguments": "{}", "name": "read_file", "id": "1"}]
+    assert output_fingerprint("hi", a) == output_fingerprint("hi", b)
+
+
+def test_output_fingerprint_differs_for_different_outputs():
+    calls = [{"id": "1", "name": "read_file", "arguments": "{}"}]
+    assert output_fingerprint("hi", calls) != output_fingerprint("hi!", calls)
+    assert output_fingerprint("hi", calls) != output_fingerprint("hi", [])
+    assert output_fingerprint("", []) == output_fingerprint("", [])
+
+
+def test_recent_request_window_covers_more_than_five():
+    # A window of 5 is too small (a model cycling through six or seven
+    # alternating steps would slip past it), so the window is larger.
+    assert RECENT_REQUEST_WINDOW > 5
 
 
 def test_default_step_timeout_is_1800():
@@ -547,6 +571,10 @@ def test_run_agent_refuses_repeated_request(capsys, monkeypatch):
         "coding_harness.agent.request_fingerprint", lambda messages: "same"
     )
     monkeypatch.setattr(
+        "coding_harness.agent.output_fingerprint",
+        lambda content, tool_calls: f"out-{len(content)}",
+    )
+    monkeypatch.setattr(
         "coding_harness.agent._stream_completion",
         _stream_returning(("working", [_tool_call("read_file")])),
     )
@@ -559,7 +587,49 @@ def test_run_agent_refuses_repeated_request(capsys, monkeypatch):
     # Only the first request runs; the second, identical one is refused.
     assert out.count("Refused") == 1
     assert "identical" in out
+    assert "Duplicate request" in out
     assert "Done" not in out
+
+
+def test_run_agent_refuses_repeated_output(capsys, monkeypatch):
+    # The requests differ (the tool results grow the history), but the
+    # model keeps producing the identical output: that must be refused too.
+    monkeypatch.setattr(
+        "coding_harness.agent._stream_completion",
+        _stream_returning(("working", [_tool_call("read_file")])),
+    )
+    monkeypatch.setattr(
+        "coding_harness.agent.execute_tool",
+        lambda name, args: ToolExecution(result="x"),
+    )
+    run_agent(FakeClient([]), "m", "task")
+    out = capsys.readouterr().out
+    # Only the first output runs; the second, identical one is refused.
+    assert out.count("Refused") == 1
+    assert "identical" in out
+    assert "Duplicate output" in out
+    assert "Done" not in out
+
+
+def test_run_agent_allows_alternating_outputs(capsys, monkeypatch):
+    # Different outputs must not be refused, even when they repeat across
+    # the window (as long as no exact duplicate occurs).
+    monkeypatch.setattr(
+        "coding_harness.agent._stream_completion",
+        _stream_returning(
+            ("working", [_tool_call("read_file")]),
+            ("still working", [_tool_call("read_file")]),
+            ("all done", []),
+        ),
+    )
+    monkeypatch.setattr(
+        "coding_harness.agent.execute_tool",
+        lambda name, args: ToolExecution(result="x"),
+    )
+    run_agent(FakeClient([]), "m", "task")
+    out = capsys.readouterr().out
+    assert "Refused" not in out
+    assert "Done" in out
 
 
 def test_run_agent_executes_tools_then_finishes(capsys, monkeypatch):

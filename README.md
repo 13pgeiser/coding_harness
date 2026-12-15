@@ -29,9 +29,13 @@ the harness with `python -m coding_harness`.
 | `--max-context-length` | the model's `max_model_len` | Override of the maximum context length in tokens; the effective limit is `min(this value, the model's value)`. |
 
 There is no limit on the number of steps. Instead, each step must finish
-within the step timeout (`--step-timeout`, default 1800 s), and a model
-request that is identical to one of the last five requests is refused with
-a clear message, so the agent cannot get stuck in an endless loop. Every
+within the step timeout (`--step-timeout`, default 1800 s), and the history
+is verified for both the model requests and the model outputs: a request
+identical to one of the last ten requests, or an output identical to one of
+the last ten outputs, is refused with a clear message, so the agent cannot
+get stuck in an endless loop (the window used to be 5, which was too small:
+a model cycling through six or seven alternating steps would slip past it).
+Every
 step is numbered (`[Step 1]`, `[Step 2]`, …) in the output; while waiting
 for the model, the spinner shows the elapsed time and the countdown of the
 step timeout. In the tool boxes, the diffs of `edit_file`/`multi_edit`
