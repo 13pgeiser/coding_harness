@@ -7,6 +7,30 @@ from openai import OpenAI
 
 from coding_harness.agent import resolve_model, run_agent
 
+TOOL_DESCRIPTION = (
+    "the tools run_shell (executes shell commands, with a 240 s timeout), "
+    "read_file (reads a file, optionally restricted to a 1-based inclusive "
+    "line range), write_file (writes or overwrites a file), edit_file "
+    "(replaces a unique, exact text block in a file) and multi_edit "
+    "(applies several such replacements to one file atomically)"
+)
+
+
+def build_prompt(model: str, prompt: str | None = None) -> str:
+    """Compose the prompt sent to the agent.
+
+    The first lines describe the agent, its tools and the environment;
+    they are followed by the task, taken from ``--prompt`` or defaulting
+    to implementing ``task.md``.
+    """
+    task = prompt if prompt is not None else "Implement task.md."
+    return (
+        f"You are {model} a software engineering agent with {TOOL_DESCRIPTION}.\n"
+        f"The current directory is {os.getcwd()}\n"
+        "Read AGENTS.md if it exists.\n"
+        f"{task}"
+    )
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Minimal coding agent harness.")
@@ -21,6 +45,12 @@ def parse_args():
         help="Model name to use. If not given, the first model the proxy "
         "provides is used (falling back to 'local').",
     )
+    parser.add_argument(
+        "--prompt",
+        default=None,
+        help="Prompt describing the task. If not given, the agent is asked "
+        "to implement task.md.",
+    )
     return parser.parse_args()
 
 
@@ -32,8 +62,7 @@ def main():
     )
     model = resolve_model(client, args.model)
     print(f"Using base_url={args.base_url}, model={model}")
-    prompt = f"Current directory: {os.getcwd()}\nRead AGENTS.md if it exists. Implement task.md"
-    run_agent(client, model, prompt)
+    run_agent(client, model, build_prompt(model, args.prompt))
 
 
 if __name__ == "__main__":
