@@ -486,9 +486,49 @@ def _handle_command(command: str, client, model, messages, context_limit) -> boo
                 "[yellow]Nothing to compact[/yellow] (the conversation is below "
                 "the compaction threshold or compaction is not available)."
             )
-    else:
-        console.print(f"Unknown command: {command} (try /compact or /quit)")
+        return False
+    if not command:
+        # An empty line carries no command (e.g. the user just pressed
+        # Enter); ignore it silently.
+        return False
+    console.print(f"Unknown command: {command} (try /compact or /quit)")
     return False
+
+
+def _poll_user_command(client, model, messages, context_limit, stdin, interactive):
+    """Handle one line of user input between steps.
+
+    Returns ``True`` to end the run, ``False`` to continue, or ``"message"``
+    when the user typed a follow-up instruction that was appended to the
+    conversation (interactive mode only).
+    """
+    if not interactive:
+        # Non-interactive runs never wait for the user; a provided stdin
+        # is only drained so that stray commands do not block.
+        if stdin is None or stdin.closed:
+            return False
+        line = stdin.readline()
+        if not line:
+            return False
+        return _handle_command(line.strip(), client, model, messages, context_limit)
+    # Interactive mode: prompt for input and wait for the user.
+    if stdin is None or stdin.closed:
+        console.print("[bold green][Done][/bold green]")
+        return True
+    console.print("[bold cyan]You:[/bold cyan] ", end="")
+    line = stdin.readline()
+    if not line:
+        console.print("[bold green][Done][/bold green]")
+        return True
+    command = line.strip()
+    if not command:
+        # Just an empty line; ask again.
+        return False
+    if command.startswith("/"):
+        return _handle_command(command, client, model, messages, context_limit)
+    # Free text is a follow-up instruction for the agent.
+    messages.append({"role": "user", "content": command})
+    return "message"
 
 
 def run_agent(
@@ -498,6 +538,7 @@ def run_agent(
     step_timeout: float | None = DEFAULT_STEP_TIMEOUT,
     max_context_length: int | None = None,
     stdin=None,
+    interactive: bool = False,
 ):
     """Run the agent loop until the model replies without tool calls.
 
@@ -509,9 +550,14 @@ def run_agent(
     When the context usage reaches ``compact_threshold`` of the effective
     context limit (``min(max_context_length, proxy's max_model_len)``),
     the conversation is compacted (server-side via the Responses API,
-    falling back to a local summary). ``stdin`` is polled between steps;
-    the commands ``/compact`` (manual compaction) and ``/quit`` end or
-    compact the run.
+    falling back to a local summary).
+
+    In interactive mode the loop waits for user input between steps:
+    ``/compact`` compacts the conversation, ``/quit`` and ``/exit`` end
+    the run (EOF does too), and any other line is treated as a follow-up
+    instruction appended to the conversation. Non-interactive runs never
+    wait for the user: they finish as soon as the model replies without
+    tool calls.
     """
     context_limit = resolve_context_limit(client, model, max_context_length)
     messages = [
@@ -519,19 +565,32 @@ def run_agent(
             "role": "system",
             "content": "You are an autonomous coding agent. Use the provided tools to write, test, and debug code until the user's task is fully verified.",
         },
-        {"role": "user", "content": task},
     ]
+    if task:
+        messages.append({"role": "user", "content": task})
     prompt_tokens = None
     recent_fingerprints: list[str] = []
+    # Whether the user should be prompted for input before the next step.
+    # In interactive mode this starts true when there is no task to run,
+    # so the session begins by asking what to do.
+    awaiting_input = interactive and not task
 
     while True:
-        # Poll for user commands between steps (e.g. /compact).
-        if stdin is not None and not stdin.closed:
-            line = stdin.readline()
-            if line and _handle_command(
-                line.strip(), client, model, messages, context_limit
-            ):
+        # In interactive mode, wait for user input between steps; in
+        # non-interactive runs never block on the user.
+        if interactive and awaiting_input:
+            poll = _poll_user_command(
+                client, model, messages, context_limit, stdin, interactive=True
+            )
+            if poll is True:
                 return
+            if poll is not False:
+                # A follow-up message was appended; run the next step.
+                awaiting_input = False
+            else:
+                # /compact was handled (or an empty line was entered);
+                # ask the user again.
+                continue
 
         step_start = time.monotonic()
 
@@ -580,9 +639,13 @@ def run_agent(
         recent_fingerprints.append(fingerprint)
         del recent_fingerprints[:-RECENT_REQUEST_WINDOW]
 
-        # If the model didn't call a tool, it's finished and replying to the user
+        # If the model didn't call a tool, this turn is finished. Non-
+        # interactive runs end here; interactive ones wait for the user.
         if not tool_calls:
             console.print("[bold green][Done][/bold green]")
+            if interactive:
+                awaiting_input = True
+                continue
             return
 
         remaining = _remaining()

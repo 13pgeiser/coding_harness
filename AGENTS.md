@@ -7,8 +7,13 @@ Minimal coding harness.
    with `python -m coding_harness`.
 - `make setup` creates the venv (if it does not exist) and installs
   requirements.
-- The harness takes a `--prompt` parameter describing the task; if it is
-  not given, the agent is asked to implement `task.md`. See README.md.
+- The harness takes a `--prompt` parameter describing the task; with
+  `--prompt` the run is non-interactive (execute the task and exit).
+  Without it, `task.md` provides the task ("Implement task.md"); if there
+  is no `task.md` the run is fully interactive. See README.md.
+- In interactive mode the loop waits for user input between steps:
+  `/compact` compacts, `/quit` and `/exit` (and EOF) end the run, and any
+  other text is a follow-up instruction appended to the conversation.
 - Context compaction keeps the conversation within the context limit:
   - The effective maximum context length is
     `min(--max-context-length, the proxy's max_model_len)`; if neither is

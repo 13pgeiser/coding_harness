@@ -892,9 +892,10 @@ def test_run_agent_does_not_compact_below_threshold(capsys, monkeypatch):
 def test_run_agent_compact_command_via_stdin(capsys, monkeypatch):
     import io
 
-    # The first stdin line triggers /compact (which compacts because the
-    # fake client reports a compaction item and usage is unknown -> the
-    # estimate is used with a threshold of 1000... make it certain).
+    # Interactive mode: after the task turn, the first stdin line
+    # triggers /compact (which compacts because the fake client reports
+    # a compaction item and usage is unknown -> the estimate is used
+    # with a small threshold).
     stdin = io.StringIO("/compact\n")
     monkeypatch.setattr(
         "coding_harness.agent._stream_completion",
@@ -907,7 +908,7 @@ def test_run_agent_compact_command_via_stdin(capsys, monkeypatch):
         [model("m", 10_000)],
         responses=FakeResponses(output=[{"type": "compaction"}]),
     )
-    run_agent(client, "m", "task", stdin=stdin)
+    run_agent(client, "m", "task", stdin=stdin, interactive=True)
     out = capsys.readouterr().out
     assert "Conversation compacted" in out
     assert "Done" in out
@@ -925,7 +926,81 @@ def test_run_agent_quit_command_via_stdin(capsys, monkeypatch):
 
     monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
     client = FakeClient([model("m")])
-    run_agent(client, "m", "task", stdin=stdin)
-    # The /quit command is handled before the first model request.
+    # Fully interactive session without a task: it begins by asking the
+    # user, and /quit ends the run before any model request.
+    run_agent(client, "m", "", stdin=stdin, interactive=True)
+    assert called == []
+    assert "Done" in capsys.readouterr().out
+
+
+def test_run_agent_non_interactive_never_reads_stdin(capsys, monkeypatch):
+    """With --prompt (non-interactive) stdin is never touched, so the
+    run cannot block waiting for user input."""
+    import io
+
+    monkeypatch.setattr(
+        "coding_harness.agent._stream_completion",
+        _stream_returning(("all done", [])),
+    )
+    stdin = io.StringIO("/quit\n")
+    run_agent(FakeClient([]), "m", "task", stdin=stdin, interactive=False)
+    out = capsys.readouterr().out
+    assert "Done" in out
+    # The command was never consumed because stdin was never read.
+    assert stdin.readline() == "/quit\n"
+
+
+def test_run_agent_interactive_followup_message(capsys, monkeypatch):
+    """Interactive mode: a typed instruction (not starting with /) is
+    appended to the conversation and executed as a new turn."""
+    import io
+
+    stdin = io.StringIO("do something else\n/quit\n")
+    requested = []
+
+    def stream(client, model, messages):
+        requested.append(
+            [m.get("content") for m in messages if m.get("role") == "user"]
+        )
+        return "ok", [], None
+
+    monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
+    run_agent(FakeClient([]), "m", "", stdin=stdin, interactive=True)
+    out = capsys.readouterr().out
+    assert "You:" in out
+    # The follow-up instruction reached the model as a user message.
+    assert "do something else" in requested[0]
+    assert "Done" in out
+
+
+def test_run_agent_interactive_after_task_waits_for_user(capsys, monkeypatch):
+    """With a task, the task runs first; afterwards the interactive
+    loop waits for the user, who ends it with /quit."""
+    import io
+
+    monkeypatch.setattr(
+        "coding_harness.agent._stream_completion",
+        _stream_returning(("all done", [])),
+    )
+    stdin = io.StringIO("/quit\n")
+    run_agent(FakeClient([]), "m", "the task", stdin=stdin, interactive=True)
+    out = capsys.readouterr().out
+    assert "Done" in out
+    assert "You:" in out
+
+
+def test_run_agent_interactive_eof_ends_session(capsys, monkeypatch):
+    """Interactive mode: EOF on stdin (closed session) ends the run."""
+    import io
+
+    called = []
+
+    def stream(client, model, messages):
+        called.append(1)
+        return "", [], None
+
+    monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
+    # An empty stdin means immediate EOF.
+    run_agent(FakeClient([]), "m", "", stdin=io.StringIO(""), interactive=True)
     assert called == []
     assert "Done" in capsys.readouterr().out

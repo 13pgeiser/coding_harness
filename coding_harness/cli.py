@@ -3,6 +3,7 @@
 import argparse
 import os
 import sys
+from pathlib import Path
 
 from openai import OpenAI
 
@@ -31,6 +32,20 @@ def build_prompt(model: str, prompt: str | None = None) -> str:
         "Read AGENTS.md if it exists.\n"
         f"{task}"
     )
+
+
+def resolve_task(prompt: str | None) -> str:
+    """The task to give the agent when no ``--prompt`` was provided.
+
+    If ``task.md`` exists, the agent is asked to implement it; otherwise
+    an empty task is returned (an interactive session without a
+    pre-defined task).
+    """
+    if prompt is not None:
+        return prompt
+    if Path("task.md").exists():
+        return "Implement task.md."
+    return ""
 
 
 def parse_args():
@@ -78,13 +93,41 @@ def main():
     )
     model = resolve_model(client, args.model)
     print(f"Using base_url={args.base_url}, model={model}")
+    if args.prompt is not None:
+        # An explicit prompt: non-interactive, execute and exit.
+        run_agent(
+            client,
+            model,
+            build_prompt(model, args.prompt),
+            step_timeout=args.step_timeout or None,
+            max_context_length=args.max_context_length,
+            interactive=False,
+        )
+        return
+    task = resolve_task(None)
+    if not task:
+        # No prompt and no task.md: a fully interactive loop that only
+        # ends when the user types /quit or /exit.
+        run_agent(
+            client,
+            model,
+            build_prompt(model, ""),
+            step_timeout=args.step_timeout or None,
+            max_context_length=args.max_context_length,
+            stdin=sys.stdin,
+            interactive=True,
+        )
+        return
+    # task.md exists: execute the task, then wait for follow-up input
+    # interactively.
     run_agent(
         client,
         model,
-        build_prompt(model, args.prompt),
+        build_prompt(model, task),
         step_timeout=args.step_timeout or None,
         max_context_length=args.max_context_length,
         stdin=sys.stdin,
+        interactive=True,
     )
 
 

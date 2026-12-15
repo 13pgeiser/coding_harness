@@ -3,7 +3,7 @@
 import os
 
 from coding_harness import cli
-from coding_harness.cli import TOOL_DESCRIPTION, build_prompt
+from coding_harness.cli import TOOL_DESCRIPTION, build_prompt, resolve_task
 
 
 def test_build_prompt_default_task_is_task_md():
@@ -69,3 +69,91 @@ def test_parse_args_explicit(monkeypatch):
     assert args.prompt == "p"
     assert args.step_timeout == 60.0
     assert args.max_context_length == 32768
+
+
+# --- resolve_task ---------------------------------------------------------------
+
+
+def test_resolve_task_explicit_prompt_wins(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "task.md").write_text("do things")
+    assert resolve_task("Fix the tests") == "Fix the tests"
+
+
+def test_resolve_task_uses_task_md_when_present(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "task.md").write_text("do things")
+    assert resolve_task(None) == "Implement task.md."
+
+
+def test_resolve_task_empty_without_task_md(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert resolve_task(None) == ""
+
+
+# --- main(): interactive vs. non-interactive ------------------------------------
+
+
+def _fake_main_client(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("coding_harness.cli.OpenAI", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr("coding_harness.cli.resolve_model", lambda client, model: "m")
+
+
+def test_main_with_prompt_is_non_interactive(monkeypatch, capsys):
+    calls = []
+
+    def fake_run_agent(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    _fake_main_client(monkeypatch)
+    monkeypatch.setattr("coding_harness.cli.run_agent", fake_run_agent)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["coding_harness", "--prompt", "do the thing"],
+    )
+    cli.main()
+    assert len(calls) == 1
+    assert calls[0][1]["interactive"] is False
+    assert "stdin" not in calls[0][1]
+    assert "do the thing" in calls[0][0][2]
+
+
+def test_main_without_prompt_uses_task_md_and_is_interactive(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_run_agent(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    _fake_main_client(monkeypatch)
+    monkeypatch.setattr("coding_harness.cli.run_agent", fake_run_agent)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "task.md").write_text("do things")
+    monkeypatch.setattr("sys.argv", ["coding_harness"])
+    cli.main()
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert kwargs["interactive"] is True
+    assert kwargs["stdin"] is not None
+    assert args[2] == build_prompt("m", "Implement task.md.")
+
+
+def test_main_without_prompt_or_task_md_is_fully_interactive(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_run_agent(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    _fake_main_client(monkeypatch)
+    monkeypatch.setattr("coding_harness.cli.run_agent", fake_run_agent)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["coding_harness"])
+    cli.main()
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert kwargs["interactive"] is True
+    # The session starts without a task; the interactive loop asks the
+    # user what to do.
+    assert args[2] == build_prompt("m", "")
+    assert "Implement task.md" not in args[2]
