@@ -1,6 +1,22 @@
 """Tools available to the agent and their local implementations."""
 
 import subprocess
+from dataclasses import dataclass
+
+
+@dataclass
+class ToolExecution:
+    """The outcome of a single tool call.
+
+    ``result`` is the text fed back to the model; ``stdout``/``stderr``
+    carry the raw streams of ``run_shell`` (``None`` for other tools) so
+    the terminal UI can render them with colors.
+    """
+
+    result: str
+    stdout: str | None = None
+    stderr: str | None = None
+
 
 # 1. Define the tools the agent can use
 tools = [
@@ -195,7 +211,7 @@ def _handle_read_file(args: dict) -> str:
     return "".join(f"{first + i}: {line}" for i, line in enumerate(selected))
 
 
-def execute_tool(name: str, args: dict) -> str:
+def execute_tool(name: str, args: dict) -> ToolExecution:
     try:
         if name == "run_shell":
             res = subprocess.run(
@@ -206,17 +222,21 @@ def execute_tool(name: str, args: dict) -> str:
                 text=True,
                 timeout=240,
             )
-            return f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            return ToolExecution(
+                result=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+                stdout=res.stdout,
+                stderr=res.stderr,
+            )
         elif name == "write_file":
             with open(args["path"], "w", encoding="utf-8") as f:
                 f.write(args["content"])
-            return f"Successfully wrote to {args['path']}"
+            return ToolExecution(result=f"Successfully wrote to {args['path']}")
         elif name == "edit_file":
-            return _handle_edit_file(args)
+            return ToolExecution(result=_handle_edit_file(args))
         elif name == "multi_edit":
-            return _handle_multi_edit(args)
+            return ToolExecution(result=_handle_multi_edit(args))
         elif name == "read_file":
-            return _handle_read_file(args)
-        return f"Unknown tool: {name}"
+            return ToolExecution(result=_handle_read_file(args))
+        return ToolExecution(result=f"Unknown tool: {name}")
     except Exception as e:  # noqa: BLE001 - report any tool failure to the model
-        return f"Error executing {name}: {e!s}"
+        return ToolExecution(result=f"Error executing {name}: {e!s}")
