@@ -31,4 +31,4 @@ Minimal coding harness.
   - `multi_edit` applies several such replacements to one file
     atomically: the file is only written if all edits succeed.
 
-When commiting yourself, add "Co-authored-by: Model: / Agent" with your identity.
+When commiting yourself, add "Co-authored-by: <model> / coding_harness"
