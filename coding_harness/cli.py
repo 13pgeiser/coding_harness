@@ -64,8 +64,10 @@ def parse_args():
     parser.add_argument(
         "--prompt",
         default=None,
-        help="Prompt describing the task. If not given, the agent is asked "
-        "to implement task.md.",
+        help="Prompt describing the task. With --prompt the run is "
+        "non-interactive (execute the prompt and exit). Without it, "
+        "task.md (if it exists) provides the task; if there is no "
+        "task.md either, the run is fully interactive.",
     )
     parser.add_argument(
         "--step-timeout",
@@ -107,7 +109,8 @@ def main():
     task = resolve_task(None)
     if not task:
         # No prompt and no task.md: a fully interactive loop that only
-        # ends when the user types /quit or /exit.
+        # ends when the user types /quit or /exit. The session starts by
+        # asking the user what to do (has_task=False).
         run_agent(
             client,
             model,
@@ -116,6 +119,7 @@ def main():
             max_context_length=args.max_context_length,
             stdin=sys.stdin,
             interactive=True,
+            has_task=False,
         )
         return
     # task.md exists: execute the task, then wait for follow-up input

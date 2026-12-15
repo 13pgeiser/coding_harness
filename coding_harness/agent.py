@@ -652,8 +652,15 @@ def run_agent(
     max_context_length: int | None = None,
     stdin=None,
     interactive: bool = False,
+    has_task: bool = True,
 ):
     """Run the agent loop until the model replies without tool calls.
+
+    ``task`` is the composed prompt (see ``cli.build_prompt``); it always
+    carries the agent description, even without a task. ``has_task`` says
+    whether a real task was provided (``--prompt`` or ``task.md``): when
+    it is false and the run is interactive, the session starts by asking
+    the user what to do instead of sending the first model request.
 
     There is no step limit; instead each step (one model request plus the
     tool executions it triggers) must finish within ``step_timeout``
@@ -685,9 +692,9 @@ def run_agent(
     step = 0
     recent_fingerprints: list[str] = []
     # Whether the user should be prompted for input before the next step.
-    # In interactive mode this starts true when there is no task to run,
-    # so the session begins by asking what to do.
-    awaiting_input = interactive and not task
+    # In interactive mode this starts true when no task was given, so the
+    # session begins by asking what to do.
+    awaiting_input = interactive and not has_task
 
     while True:
         # In interactive mode, wait for user input between steps; in

@@ -136,6 +136,8 @@ def test_main_without_prompt_uses_task_md_and_is_interactive(monkeypatch, tmp_pa
     args, kwargs = calls[0]
     assert kwargs["interactive"] is True
     assert kwargs["stdin"] is not None
+    # A task.md task runs immediately: has_task stays at its default.
+    assert kwargs.get("has_task", True) is True
     assert args[2] == build_prompt("m", "Implement task.md.")
 
 
@@ -154,6 +156,8 @@ def test_main_without_prompt_or_task_md_is_fully_interactive(monkeypatch, tmp_pa
     args, kwargs = calls[0]
     assert kwargs["interactive"] is True
     # The session starts without a task; the interactive loop asks the
-    # user what to do.
+    # user what to do. has_task=False tells run_agent that the (always
+    # non-empty) prompt carries no actual task.
+    assert kwargs["has_task"] is False
     assert args[2] == build_prompt("m", "")
     assert "Implement task.md" not in args[2]

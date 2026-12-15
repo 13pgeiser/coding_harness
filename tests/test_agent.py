@@ -599,6 +599,68 @@ def test_run_agent_step_timeout_stops_long_steps(capsys, monkeypatch):
     assert "ran " not in out
 
 
+def test_run_agent_without_task_asks_user_before_first_request(capsys, monkeypatch):
+    """No ``--prompt`` and no ``task.md``: the run must not start a model
+    request on its own; it asks the user what to do first."""
+    stream = _stream_returning(("all done", []))
+    monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
+    run_agent(
+        FakeClient([]),
+        "m",
+        "header only",
+        stdin=io.StringIO("/quit\n"),
+        interactive=True,
+        has_task=False,
+    )
+    out = capsys.readouterr().out
+    # The session ends on /quit without ever requesting a completion.
+    assert stream.requested == []
+    assert "Done" in out
+    # The user was actually prompted for input.
+    assert "You:" in out
+
+
+def test_run_agent_without_task_runs_follow_up_instruction(capsys, monkeypatch):
+    """A follow-up instruction typed at the initial prompt starts the loop."""
+    first_request = []
+    stream = _stream_returning(("all done", []))
+    fake = stream
+
+    def capture(client, model, messages, step_timeout=None):
+        first_request.append(list(messages))
+        return fake(client, model, messages, step_timeout=step_timeout)
+
+    monkeypatch.setattr("coding_harness.agent._stream_completion", capture)
+    run_agent(
+        FakeClient([]),
+        "m",
+        "header only",
+        stdin=io.StringIO("fix the tests\n/quit\n"),
+        interactive=True,
+        has_task=False,
+    )
+    out = capsys.readouterr().out
+    assert len(stream.requested) == 1
+    # The typed instruction reached the model as a user message.
+    assert first_request[0][-1] == {
+        "role": "user",
+        "content": "fix the tests",
+    }
+    assert "Done" in out
+
+
+def test_run_agent_with_task_starts_without_asking(capsys, monkeypatch):
+    """``--prompt`` (or a task.md task): the first step runs immediately."""
+    stream = _stream_returning(("all done", []))
+    monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
+    run_agent(
+        FakeClient([]), "m", "do the thing", interactive=True, stdin=io.StringIO()
+    )
+    out = capsys.readouterr().out
+    assert "[Step 1]" in out
+    assert len(stream.requested) == 1
+
+
 # --- context-limit resolution with --max-context-length -----------------------
 
 
@@ -1095,7 +1157,7 @@ def test_run_agent_quit_command_via_stdin(capsys, monkeypatch):
     client = FakeClient([model("m")])
     # Fully interactive session without a task: it begins by asking the
     # user, and /quit ends the run before any model request.
-    run_agent(client, "m", "", stdin=stdin, interactive=True)
+    run_agent(client, "m", "", stdin=stdin, interactive=True, has_task=False)
     assert called == []
     assert "Done" in capsys.readouterr().out
 
@@ -1132,7 +1194,7 @@ def test_run_agent_interactive_followup_message(capsys, monkeypatch):
         return "ok", [], None
 
     monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
-    run_agent(FakeClient([]), "m", "", stdin=stdin, interactive=True)
+    run_agent(FakeClient([]), "m", "", stdin=stdin, interactive=True, has_task=False)
     out = capsys.readouterr().out
     assert "You:" in out
     # The follow-up instruction reached the model as a user message.
@@ -1168,6 +1230,8 @@ def test_run_agent_interactive_eof_ends_session(capsys, monkeypatch):
 
     monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
     # An empty stdin means immediate EOF.
-    run_agent(FakeClient([]), "m", "", stdin=io.StringIO(""), interactive=True)
+    run_agent(
+        FakeClient([]), "m", "", stdin=io.StringIO(""), interactive=True, has_task=False
+    )
     assert called == []
     assert "Done" in capsys.readouterr().out
