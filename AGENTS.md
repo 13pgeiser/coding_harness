@@ -9,6 +9,12 @@ Minimal coding harness.
   requirements.
 - The harness takes a `--prompt` parameter describing the task; if it is
   not given, the agent is asked to implement `task.md`. See README.md.
+- There is no step limit. Instead:
+  - Each step (one model request plus its tool executions) must finish
+    within a step timeout, configurable with `--step-timeout`
+    (default 1800 s; `0` disables the timeout).
+  - A model request identical to one of the last five requests is
+    refused with a clear message, to avoid endless loops.
 - `make check` sets up the dev dependencies (`requirements-dev.txt`) and
   runs the lint/format/type checks and the unit tests: `ruff check`,
   `ruff format --check`, `ty check` and `pytest tests`. Run it (and fix
@@ -26,10 +32,10 @@ Minimal coding harness.
     (`-`/`+` lines with a bit of context).
   - The model's reasoning is streamed live into an orange box while it
     thinks.
-  - Each step is labelled `[Step i/max]` together with the model name
-    and the current context usage against the maximum context limit
-    (read from the proxy's OpenAI-compatible `/models` API,
-    `max_model_len` field).
+  - Each step is labelled `[Step]` together with the model name, the
+    time left of the current step's timeout, and the current context
+    usage against the maximum context limit (read from the proxy's
+    OpenAI-compatible `/models` API, `max_model_len` field).
 - The package contains the tools: run_shell, read_file, write_file,
   edit_file and multi_edit.
   - `read_file` accepts an optional `start_line`/`end_line` range

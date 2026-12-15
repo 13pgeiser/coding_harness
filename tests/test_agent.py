@@ -13,11 +13,15 @@ from rich.console import Console
 from rich.text import Text
 
 from coding_harness.agent import (
+    DEFAULT_STEP_TIMEOUT,
     MAX_TOOL_LINES,
+    RECENT_REQUEST_WINDOW,
     render_reasoning,
     render_tool_call,
+    request_fingerprint,
     resolve_context_limit,
     resolve_model,
+    run_agent,
     step_header,
 )
 from coding_harness.tools import ToolExecution
@@ -100,18 +104,52 @@ def test_resolve_context_limit_proxy_error_returns_none():
 
 
 def test_step_header_full():
-    text = step_header(2, 50, "gpt-x", 1234, 10000).plain
-    assert text == "[Step 2/50] model=gpt-x context=1,234/10,000 tokens (12.3%)"
+    text = step_header("gpt-x", 1234, 10000).plain
+    assert text == "[Step] model=gpt-x context=1,234/10,000 tokens (12.3%)"
 
 
 def test_step_header_without_context_limit():
-    text = step_header(1, 50, "gpt-x", 500, None).plain
-    assert text == "[Step 1/50] model=gpt-x context=500 tokens"
+    text = step_header("gpt-x", 500, None).plain
+    assert text == "[Step] model=gpt-x context=500 tokens"
 
 
 def test_step_header_without_usage():
-    text = step_header(1, 10, "gpt-x", None, 1000).plain
-    assert text == "[Step 1/10] model=gpt-x"
+    text = step_header("gpt-x", None, 1000).plain
+    assert text == "[Step] model=gpt-x"
+
+
+def test_step_header_reports_time_left():
+    text = step_header("gpt-x", None, None, 1799.6).plain
+    assert text == "[Step] model=gpt-x timeout=1800s left"
+
+
+# --- request_fingerprint ------------------------------------------------------
+
+
+def test_fingerprint_identical_for_identical_requests():
+    a = [{"role": "user", "content": "hi"}]
+    b = [{"role": "user", "content": "hi"}]
+    assert request_fingerprint(a) == request_fingerprint(b)
+
+
+def test_fingerprint_ignores_key_order():
+    a = [{"role": "user", "content": "hi", "name": None}]
+    b = [{"name": None, "content": "hi", "role": "user"}]
+    assert request_fingerprint(a) == request_fingerprint(b)
+
+
+def test_fingerprint_differs_for_different_requests():
+    a = [{"role": "user", "content": "hi"}]
+    b = [{"role": "user", "content": "hi!"}]
+    assert request_fingerprint(a) != request_fingerprint(b)
+
+
+def test_recent_request_window_is_five():
+    assert RECENT_REQUEST_WINDOW == 5
+
+
+def test_default_step_timeout_is_1800():
+    assert DEFAULT_STEP_TIMEOUT == 1800.0
 
 
 # --- render_reasoning --------------------------------------------------------
@@ -187,3 +225,99 @@ def test_render_tool_call_result_within_limit_is_full():
     result = "\n".join("short lines")
     panel = render_tool_call("read_file", {}, ToolExecution(result=result))
     assert plain(panel.renderable) == result
+
+
+# --- run_agent loop behaviour (fake client, no model needed) ------------------
+
+
+def _stream_returning(*responses):
+    """Build a fake ``_stream_completion`` returning canned responses.
+
+    Each response is ``(content, tool_calls)``; requests beyond the list
+    repeat the last one. Records the messages of every request.
+    """
+    requested = []
+
+    def fake(client, model, messages):
+        requested.append(messages)
+        idx = min(len(requested) - 1, len(responses) - 1)
+        content, tool_calls = responses[idx]
+        return content, tool_calls, None
+
+    fake.requested = requested  # ty: ignore[missing-attribute]
+    return fake
+
+
+def _tool_call(name, arguments="{}"):
+    return {
+        "id": f"call-{name}",
+        "name": name,
+        "arguments": arguments,
+    }
+
+
+def test_run_agent_stops_when_model_replies_without_tools(capsys, monkeypatch):
+    monkeypatch.setattr(
+        "coding_harness.agent._stream_completion",
+        _stream_returning(("all done", [])),
+    )
+    run_agent(FakeClient([]), "m", "task")
+    assert "Done" in capsys.readouterr().out
+
+
+def test_run_agent_refuses_repeated_request(capsys, monkeypatch):
+    # Force identical request fingerprints to simulate a stuck loop.
+    monkeypatch.setattr(
+        "coding_harness.agent.request_fingerprint", lambda messages: "same"
+    )
+    monkeypatch.setattr(
+        "coding_harness.agent._stream_completion",
+        _stream_returning(("working", [_tool_call("read_file")])),
+    )
+    monkeypatch.setattr(
+        "coding_harness.agent.execute_tool",
+        lambda name, args: ToolExecution(result="x"),
+    )
+    run_agent(FakeClient([]), "m", "task")
+    out = capsys.readouterr().out
+    # Only the first request runs; the second, identical one is refused.
+    assert out.count("Refused") == 1
+    assert "identical" in out
+    assert "Done" not in out
+
+
+def test_run_agent_executes_tools_then_finishes(capsys, monkeypatch):
+    monkeypatch.setattr(
+        "coding_harness.agent.execute_tool",
+        lambda name, args: ToolExecution(result=f"ran {name}"),
+    )
+    stream = _stream_returning(
+        ("let me look", [_tool_call("read_file")]),
+        ("all done", []),
+    )
+    monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
+    run_agent(FakeClient([]), "m", "task")
+    out = capsys.readouterr().out
+    assert "ran read_file" in out
+    assert "Done" in out
+    assert "Refused" not in out
+    assert len(stream.requested) == 2
+
+
+def test_run_agent_step_timeout_stops_long_steps(capsys, monkeypatch):
+    import time
+
+    def slow_stream(client, model, messages):
+        time.sleep(0.05)
+        return "", [_tool_call("read_file")], None
+
+    monkeypatch.setattr("coding_harness.agent._stream_completion", slow_stream)
+    monkeypatch.setattr(
+        "coding_harness.agent.execute_tool",
+        lambda name, args: ToolExecution(result="x"),
+    )
+    run_agent(FakeClient([]), "m", "task", step_timeout=0.01)
+    out = capsys.readouterr().out
+    assert "timed out" in out
+    # The tool was never executed because the step had already expired.
+    assert "ran " not in out

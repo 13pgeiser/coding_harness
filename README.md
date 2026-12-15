@@ -20,11 +20,17 @@ the harness with `python -m coding_harness`.
 
 ## Command-line parameters
 
-| Parameter    | Default                     | Description                                                                                     |
-| ------------ | --------------------------- | ----------------------------------------------------------------------------------------------- |
-| `--base-url` | `http://localhost:9931/v1`  | Base URL of the OpenAI-compatible proxy.                                                         |
-| `--model`    | first model from the proxy  | Model name to use. If not given, the first model the proxy provides is used (falling back to `local`). |
-| `--prompt`   | `Implement task.md.`        | Prompt describing the task. If not given, the agent is asked to implement `task.md`.             |
+| Parameter       | Default                     | Description                                                                                     |
+| --------------- | --------------------------- | ----------------------------------------------------------------------------------------------- |
+| `--base-url`    | `http://localhost:9931/v1`  | Base URL of the OpenAI-compatible proxy.                                                         |
+| `--model`       | first model from the proxy  | Model name to use. If not given, the first model the proxy provides is used (falling back to `local`). |
+| `--prompt`      | `Implement task.md.`        | Prompt describing the task. If not given, the agent is asked to implement `task.md`.             |
+| `--step-timeout`| `1800`                      | Wall-clock timeout in seconds for a single step (one model request plus its tool executions), valid for all steps. `0` disables it. |
+
+There is no limit on the number of steps. Instead, each step must finish
+within the step timeout (`--step-timeout`, default 1800 s), and a model
+request that is identical to one of the last five requests is refused with
+a clear message, so the agent cannot get stuck in an endless loop.
 
 The prompt sent to the model always begins by identifying the agent (the
 resolved model), its supported tools and the current directory, and instructs

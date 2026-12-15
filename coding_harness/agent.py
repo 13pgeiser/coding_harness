@@ -1,6 +1,8 @@
 """The agent loop with a rich terminal UI."""
 
+import hashlib
 import json
+import time
 
 from rich.console import Console
 from rich.live import Live
@@ -15,6 +17,18 @@ console = Console()
 # and a message reports how many were hidden. ``None`` or ``0`` means the
 # output is shown in full.
 MAX_TOOL_LINES = 30
+
+# Wall-clock timeout for a single step (model request plus its tool
+# executions). ``None`` or ``0`` disables the timeout entirely.
+DEFAULT_STEP_TIMEOUT = 1800.0
+
+# Number of recent requests kept for duplicate detection: a model request
+# identical to any of the last ones means the agent is stuck in a loop.
+RECENT_REQUEST_WINDOW = 5
+
+
+class StepTimeout(Exception):
+    """Raised when a single step exceeds its wall-clock timeout."""
 
 
 def _truncate_lines(text: str) -> str:
@@ -51,11 +65,16 @@ def resolve_context_limit(client, model):
     return None
 
 
-def step_header(step, max_steps, model, prompt_tokens, context_limit):
-    """Render the `[Step i/max]` line with model and context usage."""
+def step_header(model, prompt_tokens, context_limit, time_left=None):
+    """Render the `[Step]` line with model, context usage and time left."""
     header = Text()
-    header.append(f"[Step {step}/{max_steps}]", style="bold cyan")
+    header.append("[Step]", style="bold cyan")
     header.append(f" model={model}", style="dim")
+    if time_left is not None:
+        header.append(
+            f" timeout={time_left:.0f}s left",
+            style="dim",
+        )
     if prompt_tokens is not None:
         if context_limit is not None:
             header.append(
@@ -179,7 +198,36 @@ def _stream_completion(client, model, messages):
     )
 
 
-def run_agent(client, model, task: str, max_steps: int = 100):
+def request_fingerprint(messages) -> str:
+    """A stable hash of the request payload for duplicate detection.
+
+    The conversation history (without the trailing system/user context
+    noise) is serialised deterministically and hashed, so two requests
+    can be compared for exact equality.
+    """
+    payload = json.dumps(
+        messages,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def run_agent(
+    client,
+    model,
+    task: str,
+    step_timeout: float | None = DEFAULT_STEP_TIMEOUT,
+):
+    """Run the agent loop until the model replies without tool calls.
+
+    There is no step limit; instead each step (one model request plus the
+    tool executions it triggers) must finish within ``step_timeout``
+    seconds, and requests that repeat one of the last ``RECENT_REQUEST_WINDOW``
+    requests are refused so the agent cannot loop endlessly.
+    """
     context_limit = resolve_context_limit(client, model)
     messages = [
         {
@@ -189,9 +237,32 @@ def run_agent(client, model, task: str, max_steps: int = 100):
         {"role": "user", "content": task},
     ]
     prompt_tokens = None
+    recent_fingerprints: list[str] = []
 
-    for step in range(1, max_steps + 1):
-        console.print(step_header(step, max_steps, model, prompt_tokens, context_limit))
+    while True:
+        step_start = time.monotonic()
+
+        def _remaining(_start=step_start) -> float | None:
+            """Seconds left for this step; None means no timeout."""
+            if not step_timeout or step_timeout <= 0:
+                return None
+            return max(0.0, step_timeout - (time.monotonic() - _start))
+
+        fingerprint = request_fingerprint(messages)
+        if fingerprint in recent_fingerprints:
+            console.print(
+                Panel(
+                    "[bold red]Refused:[/bold red] this request is identical to one "
+                    f"of the last {RECENT_REQUEST_WINDOW} requests. The agent appears "
+                    "to be stuck in a loop, so the operation was refused to avoid "
+                    "endless repetition.",
+                    title="Duplicate request",
+                    border_style="red",
+                )
+            )
+            return
+
+        console.print(step_header(model, prompt_tokens, context_limit, _remaining()))
         content, tool_calls, usage = _stream_completion(client, model, messages)
         if usage is not None:
             prompt_tokens = usage.prompt_tokens
@@ -211,13 +282,33 @@ def run_agent(client, model, task: str, max_steps: int = 100):
             ]
         messages.append(assistant_msg)
 
+        # Remember this request (the state it was sent from) for duplicate
+        # detection, keeping only the most recent window of them.
+        recent_fingerprints.append(fingerprint)
+        del recent_fingerprints[:-RECENT_REQUEST_WINDOW]
+
         # If the model didn't call a tool, it's finished and replying to the user
         if not tool_calls:
             console.print("[bold green][Done][/bold green]")
             return
 
+        remaining = _remaining()
+        if remaining is not None and remaining <= 0:
+            console.print(
+                f"[bold red][Stopped][/bold red]: Step timed out "
+                f"after {step_timeout:g}s."
+            )
+            return
+
         # Execute every tool the model requested
         for tc in tool_calls:
+            remaining = _remaining()
+            if remaining is not None and remaining <= 0:
+                console.print(
+                    f"[bold red][Stopped][/bold red]: Step timed out "
+                    f"after {step_timeout:g}s."
+                )
+                return
             func_args = json.loads(tc["arguments"] or "{}")
             execution = execute_tool(tc["name"], func_args)
             console.print(render_tool_call(tc["name"], func_args, execution))
@@ -229,8 +320,6 @@ def run_agent(client, model, task: str, max_steps: int = 100):
                     "content": execution.result,
                 }
             )
-
-    console.print("[bold red][Stopped][/bold red]: Reached maximum steps.")
 
 
 def resolve_model(client, model):

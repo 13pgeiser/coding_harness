@@ -42,6 +42,7 @@ def test_parse_args_defaults(monkeypatch):
     assert args.base_url == "http://localhost:9931/v1"
     assert args.model is None
     assert args.prompt is None
+    assert args.step_timeout == 1800.0
 
 
 def test_parse_args_explicit(monkeypatch):
@@ -55,9 +56,12 @@ def test_parse_args_explicit(monkeypatch):
             "m",
             "--prompt",
             "p",
+            "--step-timeout",
+            "60",
         ],
     )
     args = cli.parse_args()
     assert args.base_url == "http://x:1/v1"
     assert args.model == "m"
     assert args.prompt == "p"
+    assert args.step_timeout == 60.0

@@ -5,7 +5,7 @@ import os
 
 from openai import OpenAI
 
-from coding_harness.agent import resolve_model, run_agent
+from coding_harness.agent import DEFAULT_STEP_TIMEOUT, resolve_model, run_agent
 
 TOOL_DESCRIPTION = (
     "the tools run_shell (executes shell commands, with a 240 s timeout), "
@@ -51,6 +51,14 @@ def parse_args():
         help="Prompt describing the task. If not given, the agent is asked "
         "to implement task.md.",
     )
+    parser.add_argument(
+        "--step-timeout",
+        type=float,
+        default=DEFAULT_STEP_TIMEOUT,
+        help="Wall-clock timeout in seconds for a single step (one model "
+        "request plus its tool executions), valid for all steps. Use 0 to "
+        "disable it (default: %(default)g).",
+    )
     return parser.parse_args()
 
 
@@ -62,7 +70,12 @@ def main():
     )
     model = resolve_model(client, args.model)
     print(f"Using base_url={args.base_url}, model={model}")
-    run_agent(client, model, build_prompt(model, args.prompt))
+    run_agent(
+        client,
+        model,
+        build_prompt(model, args.prompt),
+        step_timeout=args.step_timeout or None,
+    )
 
 
 if __name__ == "__main__":
