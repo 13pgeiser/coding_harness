@@ -9,8 +9,9 @@ Minimal coding harness.
   requirements.
 - The harness takes a `--prompt` parameter describing the task; with
   `--prompt` the run is non-interactive (execute the task and exit).
-  Without it, `task.md` provides the task ("Implement task.md"); if there
-  is no `task.md` the run is fully interactive. See README.md.
+  Without it, `task.md` provides the task and the run is likewise
+  non-interactive ("Implement task.md.", execute and exit); if there is no
+  `task.md` the run is fully interactive. See README.md.
 - In interactive mode the loop waits for user input between steps:
   `/compact` compacts, `/quit` and `/exit` (and EOF) end the run, and any
   other text is a follow-up instruction appended to the conversation.

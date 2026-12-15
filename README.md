@@ -24,7 +24,7 @@ the harness with `python -m coding_harness`.
 | --------------- | --------------------------- | ----------------------------------------------------------------------------------------------- |
 | `--base-url`    | `http://localhost:9931/v1`  | Base URL of the OpenAI-compatible proxy.                                                         |
 | `--model`       | first model from the proxy  | Model name to use. If not given, the first model the proxy provides is used (falling back to `local`). |
-| `--prompt`      | `Implement task.md.`        | Prompt describing the task. With `--prompt` the run is non-interactive: the task is executed and the run exits. Without it, `task.md` (if it exists) provides the task; if there is no `task.md` either, the run is fully interactive and ends only on `/quit` or `/exit`. |
+| `--prompt`      | `Implement task.md.`        | Prompt describing the task. With `--prompt` the run is non-interactive: the task is executed and the run exits. Without it, `task.md` (if it exists) provides the task and the run is likewise non-interactive (execute it and exit); if there is no `task.md` either, the run is fully interactive and ends only on `/quit` or `/exit`. |
 | `--step-timeout`| `1800`                      | Wall-clock timeout in seconds for a single step (one model request plus its tool executions), valid for all steps. `0` disables it. |
 | `--max-context-length` | the model's `max_model_len` | Override of the maximum context length in tokens; the effective limit is `min(this value, the model's value)`. |
 
@@ -69,7 +69,7 @@ While the agent runs interactively, you can type commands on stdin:
 | `/quit`   | End the run (also `/exit`, and EOF on stdin).            |
 | any other text | Treated as a follow-up instruction for the agent.  |
 
-The interactive mode is only used when `--prompt` was **not** given: the
-task (from `task.md`) runs first, after which the agent waits for your
-input and continues with any follow-up instructions. With `--prompt` the
-run is fully non-interactive and never waits for stdin.
+The interactive mode is only used when neither `--prompt` nor `task.md` was
+given: the agent waits for your input between steps. With `--prompt`, or when
+`task.md` provides the task, the run is fully non-interactive and never waits
+for stdin — it executes the task and exits.

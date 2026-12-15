@@ -66,7 +66,8 @@ def parse_args():
         default=None,
         help="Prompt describing the task. With --prompt the run is "
         "non-interactive (execute the prompt and exit). Without it, "
-        "task.md (if it exists) provides the task; if there is no "
+        "task.md (if it exists) provides the task, and the run is "
+        "likewise non-interactive (execute it and exit); if there is no "
         "task.md either, the run is fully interactive.",
     )
     parser.add_argument(
@@ -122,16 +123,15 @@ def main():
             has_task=False,
         )
         return
-    # task.md exists: execute the task, then wait for follow-up input
-    # interactively.
+    # task.md exists: non-interactive, just like --prompt. Execute the
+    # task and exit; never wait for the user afterwards.
     run_agent(
         client,
         model,
         build_prompt(model, task),
         step_timeout=args.step_timeout or None,
         max_context_length=args.max_context_length,
-        stdin=sys.stdin,
-        interactive=True,
+        interactive=False,
     )
 
 

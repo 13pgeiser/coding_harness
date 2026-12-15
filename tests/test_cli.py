@@ -120,7 +120,7 @@ def test_main_with_prompt_is_non_interactive(monkeypatch, capsys):
     assert "do the thing" in calls[0][0][2]
 
 
-def test_main_without_prompt_uses_task_md_and_is_interactive(monkeypatch, tmp_path):
+def test_main_without_prompt_uses_task_md_and_is_non_interactive(monkeypatch, tmp_path):
     calls = []
 
     def fake_run_agent(*args, **kwargs):
@@ -134,8 +134,10 @@ def test_main_without_prompt_uses_task_md_and_is_interactive(monkeypatch, tmp_pa
     cli.main()
     assert len(calls) == 1
     args, kwargs = calls[0]
-    assert kwargs["interactive"] is True
-    assert kwargs["stdin"] is not None
+    # task.md makes the run non-interactive: it executes the task and
+    # exits, without ever prompting the user ("You:").
+    assert kwargs["interactive"] is False
+    assert "stdin" not in kwargs
     # A task.md task runs immediately: has_task stays at its default.
     assert kwargs.get("has_task", True) is True
     assert args[2] == build_prompt("m", "Implement task.md.")
