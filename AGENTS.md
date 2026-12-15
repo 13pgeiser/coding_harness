@@ -17,10 +17,14 @@ Minimal coding harness.
   implementations, the CLI prompt/argument handling and the agent's
   helper/rendering functions (using fake clients, no model needed).
 - The terminal UI uses the `rich` library:
-  - Tool executions are shown in a box: stdout in green, stderr in red,
-    capped to a maximum of 30 lines (a message reports how many lines
-    are hidden).
-  - The model's reasoning is streamed live into a blue box while it
+  - Tool executions are shown in a white box: stdout in green, stderr in
+    red, capped to a maximum of `MAX_TOOL_LINES` lines (a message reports
+    how many lines are hidden). `MAX_TOOL_LINES` also applies to the plain
+    tool results (e.g. `read_file`); setting it to `None` or `0` shows all
+    lines.
+  - `edit_file` and `multi_edit` report their change as a small diff
+    (`-`/`+` lines with a bit of context).
+  - The model's reasoning is streamed live into an orange box while it
     thinks.
   - Each step is labelled `[Step i/max]` together with the model name
     and the current context usage against the maximum context limit

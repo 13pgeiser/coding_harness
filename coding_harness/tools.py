@@ -4,6 +4,10 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
+# Lines of context shown around each edit of edit_file/multi_edit in the
+# human-friendly diff; "..." replaces the parts further away.
+EDIT_CONTEXT_LINES = 3
+
 
 @dataclass
 class ToolExecution:
@@ -161,6 +165,38 @@ def _edit_text(content: str, old_text: str, new_text: str, context: str) -> str:
     return content.replace(old_text, new_text, 1)
 
 
+def _format_diff(content: str, old_text: str, new_text: str, label: str = "") -> str:
+    """Render one replacement as a human-friendly snippet.
+
+    Shows up to ``EDIT_CONTEXT_LINES`` surrounding lines from ``content``
+    as context, marks the replaced block with ``-`` lines and the
+    replacement with ``+`` lines; ``...`` stands for skipped context.
+    """
+    pos = content.find(old_text)
+    if pos < 0:  # should not happen; the edit itself already succeeded
+        return label
+    lines = content.splitlines()
+    start = content.count("\n", 0, pos)
+    end = start + old_text.count("\n")  # index of the last replaced line
+    parts: list[str] = []
+    if label:
+        parts.append(label)
+    parts.append("--- replaced ---")
+    if start > EDIT_CONTEXT_LINES:
+        parts.append("  ...")
+    parts.extend(
+        f"  {line}" for line in lines[max(0, start - EDIT_CONTEXT_LINES) : start]
+    )
+    parts.extend(f"- {line}" for line in lines[start : end + 1])
+    parts.extend(f"+ {line}" for line in new_text.splitlines())
+    after = lines[end + 1 :]
+    parts.extend(f"  {line}" for line in after[:EDIT_CONTEXT_LINES])
+    if len(after) > EDIT_CONTEXT_LINES:
+        parts.append("  ...")
+    parts.append("---")
+    return "\n".join(parts)
+
+
 def _handle_edit_file(args: dict) -> str:
     path = args["path"]
     with open(path, "r", encoding="utf-8") as f:
@@ -170,7 +206,10 @@ def _handle_edit_file(args: dict) -> str:
     )
     with open(path, "w", encoding="utf-8") as f:
         f.write(updated)
-    return f"Successfully edited {path}"
+    return (
+        f"Successfully edited {path}:\n"
+        f"{_format_diff(content, args['old_text'], args['new_text'])}"
+    )
 
 
 def _handle_multi_edit(args: dict) -> str:
@@ -181,16 +220,21 @@ def _handle_multi_edit(args: dict) -> str:
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
     # Validate and apply all edits in memory first; only write if every edit works.
+    diffs = []
     for i, edit in enumerate(edits):
-        content = _edit_text(
+        new_content = _edit_text(
             content,
             edit["old_text"],
             edit["new_text"],
             f"multi_edit edit #{i + 1} on {path}",
         )
+        diffs.append(
+            _format_diff(content, edit["old_text"], edit["new_text"], f"edit #{i + 1}:")
+        )
+        content = new_content
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
-    return f"Successfully applied {len(edits)} edit(s) to {path}"
+    return f"Successfully applied {len(edits)} edit(s) to {path}:\n" + "\n".join(diffs)
 
 
 def _handle_read_file(args: dict) -> str:

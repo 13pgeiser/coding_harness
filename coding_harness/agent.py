@@ -12,8 +12,25 @@ from coding_harness.tools import ToolExecution, execute_tool, tools
 console = Console()
 
 # Tool output is capped to this many lines; any further lines are hidden
-# and a message reports how many were hidden.
+# and a message reports how many were hidden. ``None`` or ``0`` means the
+# output is shown in full.
 MAX_TOOL_LINES = 30
+
+
+def _truncate_lines(text: str) -> str:
+    """Cut ``text`` down to at most MAX_TOOL_LINES lines.
+
+    The last visible line is replaced by a note reporting how many lines
+    were hidden. ``None`` or ``0`` for MAX_TOOL_LINES disables truncation.
+    """
+    if not MAX_TOOL_LINES:
+        return text
+    lines = text.splitlines()
+    if len(lines) <= MAX_TOOL_LINES:
+        return text
+    hidden = len(lines) - MAX_TOOL_LINES
+    visible = "\n".join(lines[:MAX_TOOL_LINES])
+    return f"{visible}\n... ({hidden} more lines hidden)"
 
 
 def resolve_context_limit(client, model):
@@ -52,17 +69,21 @@ def step_header(step, max_steps, model, prompt_tokens, context_limit):
 
 
 def render_reasoning(reasoning: str) -> Panel:
-    """The blue box that shows the model's live reasoning."""
+    """The orange box that shows the model's live reasoning."""
     return Panel(
-        Text(reasoning, end=""),
-        title="[blue]Reasoning[/blue]",
-        border_style="blue",
+        Text(reasoning, style="orange1", end=""),
+        title="[orange1]Reasoning[/orange1]",
+        border_style="orange1",
         title_align="left",
     )
 
 
 def render_tool_call(name: str, args: dict, execution: ToolExecution) -> Panel:
-    """Boxed view of one tool call: stdout green, stderr red, max 30 lines."""
+    """Boxed view of one tool call.
+
+    stdout is shown in green and stderr in red; the result is capped to
+    MAX_TOOL_LINES lines (all lines when MAX_TOOL_LINES is None or 0).
+    """
     title = Text.assemble(
         (f"{name}(", "bold"), (json.dumps(args), "dim"), (")", "bold")
     )
@@ -73,7 +94,7 @@ def render_tool_call(name: str, args: dict, execution: ToolExecution) -> Panel:
     if execution.stderr:
         lines.extend((line, "red") for line in execution.stderr.splitlines())
     hidden = 0
-    if len(lines) > MAX_TOOL_LINES:
+    if MAX_TOOL_LINES and len(lines) > MAX_TOOL_LINES:
         hidden = len(lines) - MAX_TOOL_LINES
         lines = lines[:MAX_TOOL_LINES]
     for i, (line, style) in enumerate(lines):
@@ -86,14 +107,17 @@ def render_tool_call(name: str, args: dict, execution: ToolExecution) -> Panel:
             style="dim italic",
         )
     if not lines and not hidden:
-        body.append(execution.result or "(no output)", style="dim")
-    return Panel(body, title=title, title_align="left", border_style="bright_black")
+        body.append(
+            _truncate_lines(execution.result or "(no output)"),
+            style="dim",
+        )
+    return Panel(body, title=title, title_align="left", border_style="white")
 
 
 def _stream_completion(client, model, messages):
     """Stream one completion from the model.
 
-    The reasoning is displayed live in a blue box as it flows. Returns
+    The reasoning is displayed live in an orange box as it flows. Returns
     ``(content, tool_calls, usage)`` where ``tool_calls`` is a list of
     dicts with ``id``, ``name`` and ``arguments`` keys.
     """

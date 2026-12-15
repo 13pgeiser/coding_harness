@@ -124,7 +124,7 @@ def plain(renderable: object) -> str:
 
 def test_render_reasoning_panel():
     panel = render_reasoning("thinking…")
-    assert panel.border_style == "blue"
+    assert panel.border_style == "orange1"
     assert plain(panel.renderable) == "thinking…"
     # The title carries markup that only shows once rendered.
     buf = io.StringIO()
@@ -165,3 +165,25 @@ def test_render_tool_call_reports_hidden_lines():
     execution = ToolExecution(result="ignored", stdout=long_out)
     panel = render_tool_call("run_shell", {"command": "seq"}, execution)
     assert "5 more line(s) hidden" in plain(panel.renderable)
+
+
+def test_render_tool_call_uses_white_border():
+    panel = render_tool_call("write_file", {}, ToolExecution(result="ok"))
+    assert panel.border_style == "white"
+
+
+def test_render_tool_call_truncates_long_result():
+    long_result = "\n".join(f"line{i}" for i in range(MAX_TOOL_LINES + 10))
+    panel = render_tool_call(
+        "read_file", {"path": "a.txt"}, ToolExecution(result=long_result)
+    )
+    body = plain(panel.renderable)
+    assert "line29" in body
+    assert "line30" not in body
+    assert "10 more lines hidden" in body
+
+
+def test_render_tool_call_result_within_limit_is_full():
+    result = "\n".join("short lines")
+    panel = render_tool_call("read_file", {}, ToolExecution(result=result))
+    assert plain(panel.renderable) == result

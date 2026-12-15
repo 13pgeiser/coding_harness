@@ -140,7 +140,10 @@ def test_edit_file_replaces_unique_block(tmp_path):
         "edit_file",
         {"path": str(path), "old_text": "beta", "new_text": "BETA"},
     )
-    assert res.result == f"Successfully edited {path}"
+    # The result includes a human-friendly diff of the change.
+    assert res.result.startswith(f"Successfully edited {path}:")
+    assert "- beta" in res.result
+    assert "+ BETA" in res.result
     assert path.read_text() == "alpha\nBETA\ngamma\n"
 
 
@@ -189,7 +192,11 @@ def test_multi_edit_applies_all_edits(tmp_path):
             ],
         },
     )
-    assert res.result == f"Successfully applied 2 edit(s) to {path}"
+    assert res.result.startswith(f"Successfully applied 2 edit(s) to {path}:")
+    # Every edit is shown as its own labelled diff.
+    assert "edit #1:" in res.result and "edit #2:" in res.result
+    assert "- one" in res.result and "+ 1" in res.result
+    assert "- three" in res.result and "+ 3" in res.result
     assert path.read_text() == "1\ntwo\n3\n"
 
 
