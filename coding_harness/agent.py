@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import threading
 import time
 
 from rich.console import Console
@@ -23,6 +24,20 @@ MAX_TOOL_LINES = 30
 # Wall-clock timeout for a single step (model request plus its tool
 # executions). ``None`` or ``0`` disables the timeout entirely.
 DEFAULT_STEP_TIMEOUT = 1800.0
+
+# How often the spinner label is refreshed while waiting for the model,
+# to keep the elapsed time and the timeout countdown up to date.
+SPINNER_TICK_INTERVAL = 0.5
+
+# The live reasoning box only keeps the most recent ``REASONING_MAX_CHARS``
+# characters (the rest scrolls away), so a long reasoning stream keeps
+# flowing instead of overflowing the terminal. ``0`` disables the cap.
+REASONING_MAX_CHARS = 4000
+
+# Styles for removed/added lines in the edit diffs: red and green
+# background.
+DIFF_REMOVE_STYLE = "white on #7f1d1d"
+DIFF_ADD_STYLE = "white on #14532d"
 
 # Number of recent requests kept for duplicate detection: a model request
 # identical to any of the last ones means the agent is stuck in a loop.
@@ -56,6 +71,28 @@ def _truncate_lines(text: str) -> str:
     hidden = len(lines) - MAX_TOOL_LINES
     visible = "\n".join(lines[:MAX_TOOL_LINES])
     return f"{visible}\n... ({hidden} more lines hidden)"
+
+
+def _format_duration(seconds: float) -> str:
+    """Format a number of seconds as ``m:ss`` (``65.3`` becomes ``1:05``)."""
+    total = max(0, int(seconds))
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def waiting_text(
+    model: str, elapsed: float | None = None, time_left: float | None = None
+) -> Text:
+    """The spinner label: model name plus elapsed time and countdown.
+
+    Next to the spinner, the time elapsed since the step started and the
+    time left of the step timeout are shown (when known).
+    """
+    text = Text(f"Waiting for model {model}…", style="cyan")
+    if elapsed is not None:
+        text.append(f" elapsed {_format_duration(elapsed)}", style="dim")
+    if time_left is not None:
+        text.append(f" time left {_format_duration(time_left)}", style="dim")
+    return text
 
 
 def resolve_context_limit(client, model, max_context_length=None):
@@ -173,10 +210,10 @@ def build_responses_input(messages) -> list:
     return prune_before_compaction(to_responses_items(messages))
 
 
-def step_header(model, prompt_tokens, context_limit, time_left=None):
-    """Render the `[Step]` line with model, context usage and time left."""
+def step_header(model, step, prompt_tokens, context_limit, time_left=None):
+    """Render the `[Step N]` line: step number, model, context usage, time."""
     header = Text()
-    header.append("[Step]", style="bold cyan")
+    header.append(f"[Step {step}]", style="bold cyan")
     header.append(f" model={model}", style="dim")
     if time_left is not None:
         header.append(
@@ -196,7 +233,15 @@ def step_header(model, prompt_tokens, context_limit, time_left=None):
 
 
 def render_reasoning(reasoning: str) -> Panel:
-    """The orange box that shows the model's live reasoning."""
+    """The orange box that shows the model's live reasoning.
+
+    Only the most recent ``REASONING_MAX_CHARS`` characters are kept
+    (prefixed with an ellipsis and suffixed by the newest text), so a
+    long reasoning stream keeps scrolling instead of overflowing the
+    terminal window.
+    """
+    if REASONING_MAX_CHARS and len(reasoning) > REASONING_MAX_CHARS:
+        reasoning = "…" + reasoning[-REASONING_MAX_CHARS:]
     return Panel(
         Text(reasoning, style="orange1", end=""),
         title="[orange1]Reasoning[/orange1]",
@@ -205,11 +250,39 @@ def render_reasoning(reasoning: str) -> Panel:
     )
 
 
-def render_tool_call(name: str, args: dict, execution: ToolExecution) -> Panel:
+def render_tool_result(result: str, is_edit: bool = False) -> Text:
+    """A tool result as rich text, with edit diffs highlighted.
+
+    The result is capped to MAX_TOOL_LINES lines. When ``is_edit`` is
+    set, removed lines (``- …``) get a red background and added lines
+    (``+ …``) a green background; the ``--- … ---`` markers stay bold.
+    """
+    body = Text()
+    for i, line in enumerate(_truncate_lines(result).split("\n")):
+        if i:
+            body.append("\n")
+        if not is_edit:
+            body.append(line)
+        elif line.startswith("---"):
+            body.append(line, style="bold dim")
+        elif line.startswith("- "):
+            body.append(line, style=DIFF_REMOVE_STYLE)
+        elif line.startswith("+ "):
+            body.append(line, style=DIFF_ADD_STYLE)
+        else:
+            body.append(line)
+    return body
+
+
+def render_tool_call(
+    name: str, args: dict, execution: ToolExecution, is_edit: bool = False
+) -> Panel:
     """Boxed view of one tool call.
 
     stdout is shown in green and stderr in red; the result is capped to
     MAX_TOOL_LINES lines (all lines when MAX_TOOL_LINES is None or 0).
+    For edit tools (``is_edit``), removed lines get a red background and
+    added lines a green background (see ``render_tool_result``).
     """
     title = Text.assemble(
         (f"{name}(", "bold"), (json.dumps(args), "dim"), (")", "bold")
@@ -234,29 +307,57 @@ def render_tool_call(name: str, args: dict, execution: ToolExecution) -> Panel:
             style="dim italic",
         )
     if not lines and not hidden:
-        body.append(
-            _truncate_lines(execution.result or "(no output)"),
-            style="dim",
-        )
+        result = execution.result or "(no output)"
+        if is_edit:
+            body.append(render_tool_result(result, is_edit=True))
+        else:
+            body.append(_truncate_lines(result), style="dim")
     return Panel(body, title=title, title_align="left", border_style="white")
 
 
-def render_waiting(model: str) -> Status:
-    """The spinner shown while waiting for the model's response."""
+def render_waiting(
+    model: str, elapsed: float | None = None, time_left: float | None = None
+) -> Status:
+    """The spinner shown while waiting for the model's response.
+
+    Beside the model name it shows the time elapsed since the step
+    started and the countdown of the step timeout (when known).
+    """
     return Status(
-        Text(f"Waiting for model {model}…", style="cyan"),
+        waiting_text(model, elapsed, time_left),
         console=console,
         spinner="dots",
         spinner_style="cyan",
     )
 
 
-def _stream_completion(client, model, messages):
+def _spinner_ticker(status, model, start, step_timeout, stop_event):
+    """Refresh the spinner label until ``stop_event`` is set.
+
+    Runs in a background thread: every ``SPINNER_TICK_INTERVAL`` seconds
+    the label is updated with the elapsed time and the remaining time of
+    the step timeout.
+    """
+    interval = SPINNER_TICK_INTERVAL
+    while not stop_event.wait(interval):
+        elapsed = time.monotonic() - start
+        time_left = None
+        if step_timeout and step_timeout > 0:
+            time_left = max(0.0, step_timeout - elapsed)
+        try:
+            status.update(waiting_text(model, elapsed, time_left))
+        except Exception:  # noqa: BLE001 - the spinner is best-effort
+            return
+
+
+def _stream_completion(client, model, messages, step_timeout=None):
     """Stream one completion from the model.
 
-    A spinner is shown while waiting for the model to answer; the
+    A spinner is shown while waiting for the model to answer; next to it
+    the elapsed time and the step-timeout countdown tick along. The
     reasoning is displayed live in an orange box as it flows (replacing
-    the spinner). Returns ``(content, tool_calls, usage)`` where
+    the spinner); only its most recent part is kept so long reasoning
+    keeps scrolling. Returns ``(content, tool_calls, usage)`` where
     ``tool_calls`` is a list of dicts with ``id``, ``name`` and
     ``arguments`` keys.
     """
@@ -264,8 +365,16 @@ def _stream_completion(client, model, messages):
     reasoning_parts = []
     tool_calls: dict = {}
     usage = None
+    start = time.monotonic()
     spinner = render_waiting(model)
     spinner.start()
+    stop_spinner = threading.Event()
+    ticker = threading.Thread(
+        target=_spinner_ticker,
+        args=(spinner, model, start, step_timeout, stop_spinner),
+        daemon=True,
+    )
+    ticker.start()
     live = None
     try:
         stream = client.chat.completions.create(
@@ -286,6 +395,8 @@ def _stream_completion(client, model, messages):
             if reasoning:
                 reasoning_parts.append(reasoning)
                 if live is None:
+                    # The reasoning box takes over from the spinner.
+                    stop_spinner.set()
                     spinner.stop()
                     live = Live(
                         render_reasoning(""),
@@ -309,6 +420,8 @@ def _stream_completion(client, model, messages):
                     if tc.function.arguments:
                         entry["arguments"] += tc.function.arguments
     finally:
+        stop_spinner.set()
+        ticker.join(timeout=2)
         spinner.stop()
     if live is not None:
         live.stop()
@@ -569,6 +682,7 @@ def run_agent(
     if task:
         messages.append({"role": "user", "content": task})
     prompt_tokens = None
+    step = 0
     recent_fingerprints: list[str] = []
     # Whether the user should be prompted for input before the next step.
     # In interactive mode this starts true when there is no task to run,
@@ -614,8 +728,13 @@ def run_agent(
             )
             return
 
-        console.print(step_header(model, prompt_tokens, context_limit, _remaining()))
-        content, tool_calls, usage = _stream_completion(client, model, messages)
+        step += 1
+        console.print(
+            step_header(model, step, prompt_tokens, context_limit, _remaining())
+        )
+        content, tool_calls, usage = _stream_completion(
+            client, model, messages, step_timeout=step_timeout
+        )
         if usage is not None:
             prompt_tokens = usage.prompt_tokens
 
@@ -667,7 +786,14 @@ def run_agent(
                 return
             func_args = json.loads(tc["arguments"] or "{}")
             execution = execute_tool(tc["name"], func_args)
-            console.print(render_tool_call(tc["name"], func_args, execution))
+            console.print(
+                render_tool_call(
+                    tc["name"],
+                    func_args,
+                    execution,
+                    is_edit=tc["name"] in ("edit_file", "multi_edit"),
+                )
+            )
             # Feed the tool output back into the conversation history
             messages.append(
                 {

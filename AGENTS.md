@@ -45,16 +45,22 @@ Minimal coding harness.
     tool results (e.g. `read_file`); setting it to `None` or `0` shows all
     lines.
   - `edit_file` and `multi_edit` report their change as a small diff
-    (`-`/`+` lines with a bit of context).
+    (`-`/`+` lines with a bit of context), with removed lines on a red
+    background and added lines on a green background.
   - The model's reasoning is streamed live into an orange box while it
-    thinks.
+    thinks. Only the most recent `REASONING_MAX_CHARS` characters are kept
+    (the rest scrolls away), so long reasoning keeps flowing instead of
+    overflowing the terminal window.
   - A spinner (`Waiting for model …`) is shown while waiting for the
     model's response; it gives way to the reasoning box as soon as
-    reasoning tokens arrive.
-  - Each step is labelled `[Step]` together with the model name, the
+    reasoning tokens arrive. Next to it, the time elapsed since the step
+    started and a countdown of the step timeout tick along (refreshed
+    every `SPINNER_TICK_INTERVAL` seconds).
+  - Each step is labelled `[Step N]` together with the model name, the
     time left of the current step's timeout, and the current context
     usage against the maximum context limit (read from the proxy's
-    OpenAI-compatible `/models` API, `max_model_len` field).
+    OpenAI-compatible `/models` API, `max_model_len` field). The step
+    counter increases with every model request.
 - The package contains the tools: run_shell, read_file, write_file,
   edit_file and multi_edit. Every tool result fed back to the model is
   capped to `TOOL_OUTPUT_MAX_TOKEN` tokens (16384; see

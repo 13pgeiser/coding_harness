@@ -17,9 +17,11 @@ from coding_harness.agent import (
     DEFAULT_STEP_TIMEOUT,
     MAX_TOOL_LINES,
     RECENT_REQUEST_WINDOW,
+    _format_duration,
     _handle_command,
     _local_compaction,
     _server_compaction,
+    _spinner_ticker,
     _stream_completion,
     build_responses_input,
     compact_threshold,
@@ -27,6 +29,7 @@ from coding_harness.agent import (
     prune_before_compaction,
     render_reasoning,
     render_tool_call,
+    render_tool_result,
     render_waiting,
     request_fingerprint,
     resolve_context_limit,
@@ -34,6 +37,7 @@ from coding_harness.agent import (
     run_agent,
     step_header,
     to_responses_items,
+    waiting_text,
 )
 from coding_harness.tools import ToolExecution
 
@@ -149,23 +153,42 @@ def test_resolve_context_limit_proxy_error_returns_none():
 
 
 def test_step_header_full():
-    text = step_header("gpt-x", 1234, 10000).plain
-    assert text == "[Step] model=gpt-x context=1,234/10,000 tokens (12.3%)"
+    text = step_header("gpt-x", 1, 1234, 10000).plain
+    assert text == "[Step 1] model=gpt-x context=1,234/10,000 tokens (12.3%)"
 
 
 def test_step_header_without_context_limit():
-    text = step_header("gpt-x", 500, None).plain
-    assert text == "[Step] model=gpt-x context=500 tokens"
+    text = step_header("gpt-x", 3, 500, None).plain
+    assert text == "[Step 3] model=gpt-x context=500 tokens"
 
 
 def test_step_header_without_usage():
-    text = step_header("gpt-x", None, 1000).plain
-    assert text == "[Step] model=gpt-x"
+    text = step_header("gpt-x", 2, None, 1000).plain
+    assert text == "[Step 2] model=gpt-x"
 
 
 def test_step_header_reports_time_left():
-    text = step_header("gpt-x", None, None, 1799.6).plain
-    assert text == "[Step] model=gpt-x timeout=1800s left"
+    text = step_header("gpt-x", 1, None, None, 1799.6).plain
+    assert text == "[Step 1] model=gpt-x timeout=1800s left"
+
+
+def test_run_agent_counts_steps(capsys, monkeypatch):
+    """Every step is labelled with its number, even without a step limit."""
+    monkeypatch.setattr(
+        "coding_harness.agent._stream_completion",
+        _stream_returning(
+            ("working", [_tool_call("read_file")]),
+            ("all done", []),
+        ),
+    )
+    monkeypatch.setattr(
+        "coding_harness.agent.execute_tool",
+        lambda name, args: ToolExecution(result="x"),
+    )
+    run_agent(FakeClient([]), "m", "task")
+    out = capsys.readouterr().out
+    assert "[Step 1]" in out
+    assert "[Step 2]" in out
 
 
 # --- request_fingerprint ------------------------------------------------------
@@ -213,6 +236,31 @@ def test_render_reasoning_panel():
     buf = io.StringIO()
     Console(file=buf).print(panel)
     assert "Reasoning" in buf.getvalue()
+
+
+def test_render_reasoning_short_text_is_unchanged():
+    assert plain(render_reasoning("short").renderable) == "short"
+
+
+def test_render_reasoning_keeps_only_the_newest_part(monkeypatch):
+    """Long reasoning keeps scrolling: the newest text stays visible."""
+    import coding_harness.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "REASONING_MAX_CHARS", 10)
+    panel = render_reasoning("a" * 100 + "TAIL")
+    shown = plain(panel.renderable)
+    assert shown.endswith("TAIL")
+    assert shown.startswith("…")
+    assert "a" * 100 not in shown
+    assert len(shown) <= 11  # ellipsis + the capped tail
+
+
+def test_render_reasoning_cap_of_zero_shows_everything(monkeypatch):
+    import coding_harness.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "REASONING_MAX_CHARS", 0)
+    long_text = "x" * 1000
+    assert plain(render_reasoning(long_text).renderable) == long_text
 
 
 # --- render_tool_call ----------------------------------------------------------
@@ -272,6 +320,66 @@ def test_render_tool_call_result_within_limit_is_full():
     assert plain(panel.renderable) == result
 
 
+# --- render_tool_result (edit diffs with red/green backgrounds) ----------------
+
+
+def test_render_tool_result_plain_result_has_no_styles():
+    body = render_tool_result("hello")
+    assert body.plain == "hello"
+    assert body._spans == []
+
+
+def test_render_tool_result_colors_removed_and_added_lines():
+    result = "--- replaced ---\n- old line\n+ new line\n  context"
+    body = render_tool_result(result, is_edit=True)
+    assert body.plain == result
+    from coding_harness.agent import DIFF_ADD_STYLE, DIFF_REMOVE_STYLE
+
+    style_map = {}
+    for span in body.spans:
+        style_map[body.plain[span.start : span.end]] = str(span.style)
+    assert style_map.get("- old line") == DIFF_REMOVE_STYLE
+    assert style_map.get("+ new line") == DIFF_ADD_STYLE
+    assert "red" in DIFF_REMOVE_STYLE or "#7f1d1d" in DIFF_REMOVE_STYLE
+    assert "green" in DIFF_ADD_STYLE or "#14532d" in DIFF_ADD_STYLE
+
+
+def test_render_tool_result_truncates_like_the_tool_panels():
+    result = "\n".join(f"line{i}" for i in range(MAX_TOOL_LINES + 10))
+    body = render_tool_result(result)
+    assert "10 more lines hidden" in body.plain
+    assert f"line{MAX_TOOL_LINES + 9}" not in body.plain
+
+
+def test_render_tool_call_edit_diffs_use_backgrounds():
+    from typing import cast
+
+    result = "Successfully edited a.txt:\n--- replaced ---\n- beta\n+ BETA\n---"
+    execution = ToolExecution(result=result)
+    panel = render_tool_call("edit_file", {"path": "a.txt"}, execution, is_edit=True)
+    body = cast(Text, panel.renderable)
+    assert "- beta" in plain(body)
+    assert "+ BETA" in plain(body)
+    # At least one span carries the red and one the green background.
+    styles = {str(span.style) for span in body.spans}
+    from coding_harness.agent import DIFF_ADD_STYLE, DIFF_REMOVE_STYLE
+
+    assert DIFF_REMOVE_STYLE in styles
+    assert DIFF_ADD_STYLE in styles
+
+
+def test_render_tool_call_non_edit_result_has_no_diff_colors():
+    from typing import cast
+
+    from coding_harness.agent import DIFF_ADD_STYLE, DIFF_REMOVE_STYLE
+
+    execution = ToolExecution(result="some output")
+    panel = render_tool_call("read_file", {"path": "a.txt"}, execution)
+    styles = {str(span.style) for span in cast(Text, panel.renderable).spans}
+    assert DIFF_REMOVE_STYLE not in styles
+    assert DIFF_ADD_STYLE not in styles
+
+
 # --- render_waiting (the "waiting for model" spinner) ------------------------
 
 
@@ -279,6 +387,65 @@ def test_render_waiting_mentions_model():
     status = render_waiting("gpt-x")
     # The spinner's text is the status message.
     assert "gpt-x" in plain(status.status)
+
+
+def test_format_duration():
+    assert _format_duration(65.3) == "1:05"
+    assert _format_duration(0.4) == "0:00"
+    assert _format_duration(1800) == "30:00"
+
+
+def test_waiting_text_shows_elapsed_and_countdown():
+    text = waiting_text("gpt-x", 5.2, 1794.8).plain
+    assert text == "Waiting for model gpt-x… elapsed 0:05 time left 29:54"
+
+
+def test_waiting_text_without_times():
+    assert waiting_text("gpt-x").plain == "Waiting for model gpt-x…"
+
+
+def test_waiting_text_without_countdown():
+    assert waiting_text("gpt-x", 12.0).plain == "Waiting for model gpt-x… elapsed 0:12"
+
+
+def test_render_waiting_shows_elapsed_and_countdown():
+    status = render_waiting("gpt-x", 3.0, 1797.0)
+    label = plain(status.status)
+    assert "gpt-x" in label
+    assert "elapsed 0:03" in label
+    assert "time left 29:57" in label
+
+
+def test_spinner_ticker_updates_and_stops(monkeypatch):
+    """The ticker refreshes the label until the stop event is set."""
+    import threading
+    import time as real_time
+
+    monkeypatch.setattr("coding_harness.agent.SPINNER_TICK_INTERVAL", 0.01)
+    updates = []
+
+    class FakeStatus:
+        def update(self, text):
+            updates.append(text.plain)
+
+    stop = threading.Event()
+    # The clock always reports one second into the step.
+    monkeypatch.setattr("coding_harness.agent.time.monotonic", lambda: 1.0)
+    thread = threading.Thread(
+        target=_spinner_ticker,
+        args=(FakeStatus(), "m", 0.0, 100.0, stop),
+    )
+    thread.start()
+    # Let the ticker refresh a couple of times, then stop it.
+    deadline = real_time.monotonic() + 2
+    while not updates and real_time.monotonic() < deadline:
+        real_time.sleep(0.01)
+    assert updates, "the ticker never refreshed the label"
+    stop.set()
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert "elapsed 0:01" in updates[0]
+    assert "time left 1:39" in updates[0]
 
 
 def test_stream_completion_shows_spinner_while_waiting(monkeypatch):
@@ -347,7 +514,7 @@ def _stream_returning(*responses):
     """
     requested = []
 
-    def fake(client, model, messages):
+    def fake(client, model, messages, step_timeout=None):
         requested.append(messages)
         idx = min(len(requested) - 1, len(responses) - 1)
         content, tool_calls = responses[idx]
@@ -416,7 +583,7 @@ def test_run_agent_executes_tools_then_finishes(capsys, monkeypatch):
 def test_run_agent_step_timeout_stops_long_steps(capsys, monkeypatch):
     import time
 
-    def slow_stream(client, model, messages):
+    def slow_stream(client, model, messages, step_timeout=None):
         time.sleep(0.05)
         return "", [_tool_call("read_file")], None
 
@@ -853,7 +1020,7 @@ def test_run_agent_compacts_when_context_fills_up(capsys, monkeypatch):
 
     # Every request reports a huge prompt usage; with a small context
     # limit the threshold is exceeded and compaction must run.
-    def stream_with_usage(client, model, messages):
+    def stream_with_usage(client, model, messages, step_timeout=None):
         class Usage:
             prompt_tokens = 100_000
 
@@ -958,7 +1125,7 @@ def test_run_agent_interactive_followup_message(capsys, monkeypatch):
     stdin = io.StringIO("do something else\n/quit\n")
     requested = []
 
-    def stream(client, model, messages):
+    def stream(client, model, messages, step_timeout=None):
         requested.append(
             [m.get("content") for m in messages if m.get("role") == "user"]
         )

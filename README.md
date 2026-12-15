@@ -31,7 +31,13 @@ the harness with `python -m coding_harness`.
 There is no limit on the number of steps. Instead, each step must finish
 within the step timeout (`--step-timeout`, default 1800 s), and a model
 request that is identical to one of the last five requests is refused with
-a clear message, so the agent cannot get stuck in an endless loop.
+a clear message, so the agent cannot get stuck in an endless loop. Every
+step is numbered (`[Step 1]`, `[Step 2]`, …) in the output; while waiting
+for the model, the spinner shows the elapsed time and the countdown of the
+step timeout. In the tool boxes, the diffs of `edit_file`/`multi_edit`
+highlight removed lines with a red background and added lines with a green
+one, and the live reasoning box keeps scrolling with the most recent text
+when the reasoning grows long.
 
 The prompt sent to the model always begins by identifying the agent (the
 resolved model), its supported tools and the current directory, and instructs
