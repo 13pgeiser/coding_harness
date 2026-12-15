@@ -179,7 +179,7 @@ def _stream_completion(client, model, messages):
     )
 
 
-def run_agent(client, model, task: str, max_steps: int = 50):
+def run_agent(client, model, task: str, max_steps: int = 100):
     context_limit = resolve_context_limit(client, model)
     messages = [
         {
