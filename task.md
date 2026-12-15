@@ -1,13 +1,10 @@
-1. Add command line parameter "--prompt". If the parameter is not given,
-then expect the work in task.md like currently.
-2. The first lines of the prompt should contain (brackets to replaced by
- meaninful information):
-- You are <model discovered, see --model> a software engineering agent
-  with <list of supported tools. Mention timeouts, range support or limits>.
-- The current directory is <os.getcwd()>
-- Read AGENTS.md if it exists.
-Finish by either the given prompt from "--prompt" or by
-the string "Implement task.md."
-3. Put a short description and document the parameters in README.md
+Integrate rich library to add boxes and colors to the terminal UI.
+- Tools execution: boxed, stdout in green, stderr in red, capped to
+  max 30 lines (with a message showing how many lines are hidden).
+- Reasoning of the model should be displayed live in a blue box and
+  thinking should flow continuously.
+- Step number (and max step) shoud contain the result of the
+  model and it should include the current context usage and
+  maximum context limit (found using openai API from the proxy).
 
 Update AGENTS.md, commit your changes when you're done.
