@@ -33,6 +33,21 @@ Minimal coding harness.
   - A model request identical to one of the last ten requests, or a model
     output identical to one of the last ten outputs, is refused with a
     clear message, to avoid endless loops.
+- Robustness:
+  - Ctrl-C ends the run cleanly (no traceback); any `run_shell` child
+    process tree is killed either way.
+  - Transient model-request failures (connection drops, timeouts, 5xx)
+    are retried (`MODEL_REQUEST_RETRIES`, default 2) before the run gives
+    up; other API errors fail immediately.
+  - Invalid tool-call arguments (bad JSON) are fed back to the model as
+    an error message instead of crashing the run.
+  - `run_shell` kills the whole process tree on timeout (see the tools
+    section below).
+  - `write_file`, `edit_file` and `multi_edit` write files atomically
+    (temporary file plus rename), so an interrupted write can never leave
+    a half-written file behind.
+  - `read_file` reads files leniently (undecodable bytes become U+FFFD)
+    and truncates files over `MAX_FILE_READ_CHARS` characters.
 - `make mrproper` removes everything that was created (the venv,
   `__pycache__` directories, `.pytest_cache`, `.ruff_cache`, …), leaving
   only the files tracked by git.
@@ -73,6 +88,12 @@ Minimal coding harness.
   edit_file and multi_edit. Every tool result fed back to the model is
   capped to `TOOL_OUTPUT_MAX_TOKEN` tokens (16384; see
   `coding_harness.tokens`, which integrates tiktoken).
+  - `run_shell` runs the command in its own process group with a 240 s
+    timeout (`SHELL_TIMEOUT`). On timeout the *entire* process tree
+    (shell, children and grandchildren) is SIGKILLed and reaped, so no
+    process is left dangling in the background; the timeout (and the
+    output produced before it) is reported to the model. Non-zero exit
+    codes are reported in the result.
   - `read_file` accepts an optional `start_line`/`end_line` range
     (1-based, inclusive); when a range is given, each line is prefixed
     with its line number.

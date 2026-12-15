@@ -3,9 +3,12 @@
 A minimal coding agent harness. It connects to an OpenAI-compatible proxy
 and runs an autonomous software engineering agent that can inspect and modify
 a codebase using a set of local tools: `run_shell` (shell commands, 240 s
-timeout), `read_file` (with optional 1-based inclusive line ranges),
+timeout — on timeout the whole process tree is killed so nothing is left
+dangling), `read_file` (with optional 1-based inclusive line ranges),
 `write_file`, `edit_file` (unique, exact text replacement) and `multi_edit`
-(several such replacements applied atomically to one file).
+(several such replacements applied atomically to one file). File writes are
+atomic (temporary file plus rename), so an interrupted write can never leave
+a half-written file behind.
 
 ## Usage
 
@@ -54,6 +57,33 @@ step timeout. In the tool boxes, the diffs of `edit_file`/`multi_edit`
 highlight removed lines with a red background and added lines with a green
 one, and the live reasoning box keeps scrolling with the most recent text
 when the reasoning grows long.
+
+## Robustness
+
+- **No dangling processes**: `run_shell` runs every command in its own
+  process group. On timeout (240 s) the *entire* process tree — the shell,
+  its children and grandchildren — is SIGKILLed and reaped, so a timed-out
+  command can never leave processes running in the background. The timeout
+  (plus any output produced before it) is reported to the model, and
+  non-zero exit codes are shown in the result.
+- **Clean Ctrl-C**: pressing Ctrl-C ends the run with a short message
+  instead of a traceback; any `run_shell` child process tree is killed
+  either way.
+- **Transient model errors are retried**: connection drops, timeouts and
+  5xx responses are retried (`MODEL_REQUEST_RETRIES`, default 2) before
+  the run gives up; other API errors (bad request, auth, …) fail
+  immediately.
+- **Invalid tool calls never crash the run**: bad tool-call JSON is fed
+  back to the model as an error message so it can retry.
+- **Atomic file writes**: `write_file`, `edit_file` and `multi_edit`
+  write through a temporary file and rename it onto the target, so an
+  interrupted write can never leave a half-written file behind.
+- **Lenient file reads**: `read_file` replaces undecodable bytes with
+  U+FFFD and truncates files over `MAX_FILE_READ_CHARS` characters
+  (use `start_line`/`end_line` to read a specific range).
+- **Safe token estimation**: if tiktoken's encoding cannot be loaded,
+  token estimates fall back to a cheap character-based approximation
+  instead of failing.
 
 The prompt sent to the model always begins by identifying the agent (the
 resolved model), its supported tools and the current directory, and instructs

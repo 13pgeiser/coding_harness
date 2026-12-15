@@ -260,24 +260,133 @@ def test_missing_shell_argument_is_reported():
     assert res.result.startswith("Error executing run_shell:")
 
 
+def test_run_shell_non_string_command_is_reported():
+    res = execute_tool("run_shell", {"command": 42})
+    assert res.result.startswith("Error executing run_shell:")
+    assert "must be a string" in res.result
+
+
+def test_run_shell_reports_non_zero_exit_code():
+    res = execute_tool("run_shell", {"command": "exit 3"})
+    assert "exit code: 3" in res.result
+
+
+def test_run_shell_timeout_reports_timeout_and_kill():
+    """The timeout is reported to the model, including the killed tree."""
+    original = tools_mod.SHELL_TIMEOUT
+    tools_mod.SHELL_TIMEOUT = 1.0
+    try:
+        res = execute_tool("run_shell", {"command": "sleep 300"})
+    finally:
+        tools_mod.SHELL_TIMEOUT = original
+    assert "timed out" in res.result
+    assert "killed" in res.result
+
+
+def test_run_shell_timeout_leaves_no_dangling_processes(tmp_path):
+    """The process tree of a timed-out command is fully reaped."""
+    import os
+    import time
+
+    original = tools_mod.SHELL_TIMEOUT
+    tools_mod.SHELL_TIMEOUT = 1.0
+    marker = tmp_path / "pids"
+    try:
+        res = execute_tool(
+            "run_shell",
+            {
+                "command": (
+                    f"sleep 300 & child=$!; sleep 300 & grandchild=$!; "
+                    f'echo "$child $grandchild" > {marker}; sleep 300'
+                )
+            },
+        )
+        assert "timed out" in res.result
+        pids = [int(p) for p in marker.read_text().split()]
+        time.sleep(0.3)
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue  # gone: exactly what we want
+            except PermissionError:
+                continue
+            raise AssertionError(f"process {pid} is still alive after the timeout")
+    finally:
+        tools_mod.SHELL_TIMEOUT = original
+
+
+def test_run_shell_keeps_output_of_timed_out_command():
+    """Partial output written before the timeout is still reported."""
+    original = tools_mod.SHELL_TIMEOUT
+    tools_mod.SHELL_TIMEOUT = 1.0
+    try:
+        res = execute_tool("run_shell", {"command": "echo partial; sleep 300"})
+    finally:
+        tools_mod.SHELL_TIMEOUT = original
+    assert res.stdout is not None and "partial" in res.stdout
+    assert "timed out" in res.result
+
+
+def test_write_file_non_string_content_is_reported(tmp_path):
+    res = execute_tool("write_file", {"path": str(tmp_path / "a.txt"), "content": 42})
+    assert res.result.startswith("Error executing write_file:")
+    assert "must be a string" in res.result
+
+
+def test_write_file_leaves_no_temp_files(tmp_path):
+    execute_tool("write_file", {"path": str(tmp_path / "a.txt"), "content": "hello"})
+    leftovers = [p for p in tmp_path.iterdir() if p.name != "a.txt"]
+    assert leftovers == []
+
+
+def test_read_file_handles_binary_content(tmp_path):
+    path = tmp_path / "bin.dat"
+    path.write_bytes(b"\x00\x01\xff\xfe not utf-8")
+    res = execute_tool("read_file", {"path": str(path)})
+    assert res.result.startswith("Error") or "\ufffd" in res.result
+
+
+def test_read_file_rejects_non_integer_line(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("one\n")
+    res = execute_tool("read_file", {"path": str(path), "start_line": "abc"})
+    assert "must be integers" in res.result
+
+
+def test_read_file_truncates_huge_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools_mod, "MAX_FILE_READ_CHARS", 50)
+    path = tmp_path / "big.txt"
+    path.write_text("aaaa\n" * 100)
+    res = execute_tool("read_file", {"path": str(path)})
+    assert "file truncated" in res.result
+    assert len(res.result) < 500
+
+
+def test_multi_edit_rejects_non_object_edits(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("x\n")
+    res = execute_tool("multi_edit", {"path": str(path), "edits": ["not an object"]})
+    assert res.result.startswith("Error executing multi_edit:")
+    assert path.read_text() == "x\n"
+
+
 def test_tool_execution_defaults():
     exec_ = ToolExecution(result="ok")
     assert exec_.stdout is None
     assert exec_.stderr is None
 
 
-def test_run_shell_timeout_error_is_reported():
+def test_run_shell_timeout_error_is_reported(monkeypatch):
     # Simulate the subprocess timeout path; the error must be surfaced to
     # the model instead of crashing the agent.
     def boom(*args: object, **kwargs: object) -> None:
         raise subprocess.TimeoutExpired(cmd="sleep", timeout=240)
 
-    mp = pytest.MonkeyPatch()
-    mp.setattr(subprocess, "run", boom)
-    try:
-        res = execute_tool("run_shell", {"command": "sleep 1000"})
-    finally:
-        mp.undo()
+    monkeypatch.setattr(tools_mod.subprocess.Popen, "wait", boom, raising=False)
+    # A short-lived command: the timeout handling itself must not depend
+    # on the actual duration of the command.
+    res = execute_tool("run_shell", {"command": "true"})
     assert "Error executing run_shell" in res.result
 
 

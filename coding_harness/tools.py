@@ -1,6 +1,9 @@
 """Tools available to the agent and their local implementations."""
 
+import os
+import signal
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from typing import Any
 
@@ -9,6 +12,17 @@ from coding_harness.tokens import cap_tool_output
 # Lines of context shown around each edit of edit_file/multi_edit in the
 # human-friendly diff; "..." replaces the parts further away.
 EDIT_CONTEXT_LINES = 3
+
+# Wall-clock timeout (seconds) for a single run_shell command. On timeout
+# the whole process tree started by the command is killed (SIGKILL to the
+# command's process group), so no process is left dangling in the
+# background.
+SHELL_TIMEOUT = 240.0
+
+# read_file reads at most this many characters of a file; huge files are
+# truncated (tool output is capped to TOOL_OUTPUT_MAX_TOKEN anyway, so
+# reading more would only waste memory).
+MAX_FILE_READ_CHARS = 4_000_000
 
 
 @dataclass
@@ -151,6 +165,125 @@ tools: list[dict[str, Any]] = [
 
 
 # 2. Implement the tool functions locally
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Best-effort: kill the entire process tree started by ``proc``.
+
+    ``run_shell`` starts the command in its own process group, so a
+    single SIGKILL to the group takes the shell, its children and any
+    grandchildren with it, leaving no dangling process behind. On
+    platforms without process groups a plain terminate is issued.
+    """
+    try:
+        if hasattr(os, "killpg"):
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                # The group is already gone (the command finished on its
+                # own in the meantime): nothing to kill.
+                pass
+        else:  # pragma: no cover - Windows has no process groups
+            proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001, S110 - the child is already gone
+            pass  # a dead child cannot be killed; that is fine
+
+
+def _run_shell(command: str) -> ToolExecution:
+    """Run one shell command, killing the whole process tree on timeout.
+
+    The command runs in its own process group (its own session), with
+    stdout and stderr redirected to separate temporary files. On timeout
+    the *entire* process group is SIGKILLed and every process is reaped
+    with ``wait()``, so a timed-out command can never leave a dangling
+    process behind. If the temporary files cannot be created, the command
+    still runs (with pipes and the classic timeout semantics).
+    """
+    try:
+        # The temp files are opened here (not in a ``with`` block) on
+        # purpose: they must stay open for the lifetime of the child
+        # process and are closed explicitly in the ``finally`` below.
+        tmp_out = tempfile.TemporaryFile()  # noqa: SIM115
+        tmp_err = tempfile.TemporaryFile()  # noqa: SIM115
+    except OSError:
+        tmp_out = tmp_err = None  # type: ignore[assignment]
+    if tmp_out is None or tmp_err is None:
+        proc = subprocess.Popen(
+            command,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    else:
+        try:
+            proc = subprocess.Popen(
+                command,
+                shell=True,
+                stdout=tmp_out,
+                stderr=tmp_err,
+                # The command (and everything it spawns) gets its own
+                # process group so the whole tree can be killed at once.
+                start_new_session=True,
+            )
+        except Exception:
+            if tmp_out is not None:
+                tmp_out.close()
+            if tmp_err is not None:
+                tmp_err.close()
+            raise
+    timed_out = False
+    try:
+        try:
+            proc.wait(timeout=SHELL_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_tree(proc)
+            proc.wait()
+        if tmp_out is not None and tmp_err is not None:
+            tmp_out.seek(0)
+            tmp_err.seek(0)
+            stdout = tmp_out.read().decode("utf-8", errors="replace")
+            stderr = tmp_err.read().decode("utf-8", errors="replace")
+        else:
+            # Pipes (the fallback path) yield bytes; decode defensively.
+            out, err = proc.communicate()
+            stdout = (
+                out.decode("utf-8", "replace")
+                if isinstance(out, bytes)
+                else (out or "")
+            )
+            stderr = (
+                err.decode("utf-8", "replace")
+                if isinstance(err, bytes)
+                else (err or "")
+            )
+        code = proc.returncode
+    finally:
+        if tmp_out is not None:
+            tmp_out.close()
+        if tmp_err is not None:
+            tmp_err.close()
+    exit_note = f"\nexit code: {code}" if code not in (0, None) else ""
+    if timed_out:
+        note = (
+            f"\nCommand timed out after {SHELL_TIMEOUT:g}s; the whole "
+            "process tree was killed."
+        )
+        stderr = f"{stderr}{note}\n"
+        result = (
+            f"STDOUT:\n{stdout}STDERR:\n{stderr}"
+            f"{exit_note}\nThe command timed out after {SHELL_TIMEOUT:g}s "
+            "and was killed (all its child processes too)."
+        )
+        return ToolExecution(
+            result=cap_tool_output(result), stdout=stdout, stderr=stderr
+        )
+    result = f"STDOUT:\n{stdout}STDERR:\n{stderr}{exit_note}"
+    return ToolExecution(result=cap_tool_output(result), stdout=stdout, stderr=stderr)
+
+
 def _edit_text(content: str, old_text: str, new_text: str, context: str) -> str:
     """Replace old_text with new_text exactly once, or raise ValueError."""
     count = content.count(old_text)
@@ -173,7 +306,13 @@ def _format_diff(content: str, old_text: str, new_text: str, label: str = "") ->
     Shows up to ``EDIT_CONTEXT_LINES`` surrounding lines from ``content``
     as context, marks the replaced block with ``-`` lines and the
     replacement with ``+`` lines; ``...`` stands for skipped context.
+    Never raises: an unsatisfiable request degrades to the label instead
+    of crashing the agent.
     """
+    if not isinstance(old_text, str) or not isinstance(new_text, str):
+        # Non-string values cannot be located or rendered; report that
+        # clearly instead of crashing.
+        return label or "--- replaced (non-string edit text) ---"
     pos = content.find(old_text)
     if pos < 0:  # should not happen; the edit itself already succeeded
         return label
@@ -199,15 +338,52 @@ def _format_diff(content: str, old_text: str, new_text: str, label: str = "") ->
     return "\n".join(parts)
 
 
+def _validate_text(value: Any, what: str) -> str:
+    """Ensure ``value`` is a string, or raise a clear error."""
+    if not isinstance(value, str):
+        raise ValueError(  # noqa: TRY004 - the message is fed back to the model
+            f"{what} must be a string, got {type(value).__name__}."
+        )
+    return value
+
+
+def _atomic_write(path: str, content: str) -> None:
+    """Write ``content`` to ``path`` atomically.
+
+    The new content is written to a temporary file in the same directory
+    and then moved over the target, so an interrupted write can never
+    leave a half-written file behind.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    # The context manager deliberately does NOT delete the file on exit
+    # (delete=False): os.replace() moves it onto the target afterwards,
+    # and a failure path unlinks it explicitly.
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=directory,
+        prefix=".coding_harness_tmp_",
+        delete=False,
+    ) as tmp:
+        tmp_name = tmp.name
+        try:
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        except BaseException:
+            os.unlink(tmp_name)
+            raise
+    os.replace(tmp_name, path)
+
+
 def _handle_edit_file(args: dict) -> str:
-    path = args["path"]
+    path = _validate_text(args["path"], "path")
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
     updated = _edit_text(
         content, args["old_text"], args["new_text"], f"edit_file on {path}"
     )
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(updated)
+    _atomic_write(path, updated)
     return (
         f"Successfully edited {path}:\n"
         f"{_format_diff(content, args['old_text'], args['new_text'])}"
@@ -215,8 +391,12 @@ def _handle_edit_file(args: dict) -> str:
 
 
 def _handle_multi_edit(args: dict) -> str:
-    path = args["path"]
+    path = _validate_text(args["path"], "path")
     edits = args["edits"]
+    if not isinstance(edits, list):
+        raise ValueError(  # noqa: TRY004 - the message is fed back to the model
+            f"edits must be a list, got {type(edits).__name__}."
+        )
     if not edits:
         raise ValueError("multi_edit requires at least one edit.")
     with open(path, "r", encoding="utf-8") as f:
@@ -224,6 +404,10 @@ def _handle_multi_edit(args: dict) -> str:
     # Validate and apply all edits in memory first; only write if every edit works.
     diffs = []
     for i, edit in enumerate(edits):
+        if not isinstance(edit, dict):
+            raise ValueError(  # noqa: TRY004 - fed back to the model
+                f"multi_edit edit #{i + 1} must be an object."
+            )
         new_content = _edit_text(
             content,
             edit["old_text"],
@@ -234,21 +418,44 @@ def _handle_multi_edit(args: dict) -> str:
             _format_diff(content, edit["old_text"], edit["new_text"], f"edit #{i + 1}:")
         )
         content = new_content
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
+    _atomic_write(path, content)
     return f"Successfully applied {len(edits)} edit(s) to {path}:\n" + "\n".join(diffs)
 
 
 def _handle_read_file(args: dict) -> str:
-    with open(args["path"], "r", encoding="utf-8") as f:
+    with open(args["path"], "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
+    truncated = False
+    if len("".join(lines)) > MAX_FILE_READ_CHARS:
+        # Keep only as many whole lines as fit into the character budget.
+        budget = 0
+        keep = 0
+        for i, line in enumerate(lines):
+            budget += len(line)
+            if budget > MAX_FILE_READ_CHARS:
+                keep = i
+                break
+            keep = i + 1
+        lines = lines[:keep]
+        truncated = True
     start = args.get("start_line")
     end = args.get("end_line")
     if start is None and end is None:
-        return "".join(lines)
+        text = "".join(lines)
+        if truncated:
+            text += (
+                f"\n... (file truncated to the first {len(lines)} lines, "
+                f"over {MAX_FILE_READ_CHARS} characters; use start_line/end_line)"
+            )
+        return text
     total = len(lines)
-    first = 1 if start is None else int(start)
-    last = total if end is None else int(end)
+    try:
+        first = 1 if start is None else int(start)
+        last = total if end is None else int(end)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"start_line and end_line must be integers, got {start!r} and {end!r}."
+        ) from None
     if first < 1:
         raise ValueError(f"start_line must be >= 1, got {first}.")
     if last < first:
@@ -267,24 +474,11 @@ def execute_tool(name: str, args: dict) -> ToolExecution:
     """
     try:
         if name == "run_shell":
-            res = subprocess.run(
-                args["command"],
-                check=False,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=240,
-            )
-            result = f"STDOUT:\n{res.stdout}STDERR:\n{res.stderr}"
-            return ToolExecution(
-                result=cap_tool_output(result),
-                stdout=res.stdout,
-                stderr=res.stderr,
-            )
+            return _run_shell(_validate_text(args.get("command"), "command"))
         elif name == "write_file":
-            with open(args["path"], "w", encoding="utf-8") as f:
-                f.write(args["content"])
-            return ToolExecution(result=f"Successfully wrote to {args['path']}")
+            path = _validate_text(args.get("path"), "path")
+            _atomic_write(path, _validate_text(args.get("content"), "content"))
+            return ToolExecution(result=f"Successfully wrote to {path}")
         elif name == "edit_file":
             return ToolExecution(result=cap_tool_output(_handle_edit_file(args)))
         elif name == "multi_edit":

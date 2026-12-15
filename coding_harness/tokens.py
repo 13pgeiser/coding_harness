@@ -47,8 +47,13 @@ def count_tokens(text: str) -> int:
                 _encoding = tiktoken.get_encoding("o200k_base")
             except Exception as e:  # noqa: BLE001 - fall back to an estimate
                 logger.warning("Could not load tiktoken encoding: %s", e)
-                return -(-len(text) // 4)
+                return _estimate_tokens(text)
     return len(_encoding.encode(text))
+
+
+def _estimate_tokens(text: str) -> int:
+    """Cheap approximation used when tiktoken is unavailable."""
+    return -(-len(text) // 4)
 
 
 def reset_encoding_cache() -> None:
@@ -87,7 +92,13 @@ def cap_tool_output(text: str, max_tokens: int = TOOL_OUTPUT_MAX_TOKEN) -> str:
 
 def messages_token_estimate(messages) -> int:
     """Estimate the token count of a chat message list with tiktoken."""
-    return sum(count_tokens(_stringify_message(m)) for m in messages)
+    total = 0
+    for m in messages:
+        try:
+            total += count_tokens(_stringify_message(m))
+        except Exception as e:  # noqa: BLE001 - one odd item must not break the estimate
+            logger.warning("Could not estimate a message: %s", e)
+    return total
 
 
 def _stringify_message(message) -> str:

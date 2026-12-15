@@ -9,6 +9,8 @@ import io
 from types import SimpleNamespace
 from typing import cast
 
+import pytest
+from openai import APIConnectionError
 from rich.console import Console
 from rich.text import Text
 
@@ -17,6 +19,7 @@ from coding_harness.agent import (
     DEFAULT_STEP_TIMEOUT,
     MAX_TOOL_LINES,
     RECENT_REQUEST_WINDOW,
+    _create_completion_with_retry,
     _format_duration,
     _handle_command,
     _local_compaction,
@@ -27,6 +30,7 @@ from coding_harness.agent import (
     compact_threshold,
     maybe_compact,
     output_fingerprint,
+    parse_tool_arguments,
     prune_before_compaction,
     render_reasoning,
     render_tool_call,
@@ -878,6 +882,113 @@ def test_build_responses_input_prunes_to_compaction_item():
 def test_build_responses_input_without_compaction_item():
     messages = [{"role": "user", "content": "hello"}]
     assert build_responses_input(messages) == [{"role": "user", "content": "hello"}]
+
+
+# --- parse_tool_arguments ------------------------------------------------------
+
+
+def test_parse_tool_arguments_valid():
+    assert parse_tool_arguments('{"a": 1}') == {"a": 1}
+    assert parse_tool_arguments("") == {}
+    assert parse_tool_arguments(None) == {}
+
+
+def test_parse_tool_arguments_invalid_json():
+    with pytest.raises(ValueError, match="not valid JSON"):
+        parse_tool_arguments("{not json")
+
+
+def test_parse_tool_arguments_rejects_non_object():
+    with pytest.raises(ValueError, match="JSON object"):
+        parse_tool_arguments("[1, 2]")
+
+
+# --- model request retries ------------------------------------------------------
+
+
+def _fake_connection_error():
+    """An APIConnectionError without touching the real httpx plumbing."""
+    request = SimpleNamespace(headers={}, method="POST", url="http://x")
+    return APIConnectionError(request=request)  # ty: ignore[invalid-argument-type]
+
+
+def test_create_completion_with_retry_retries_transient_errors(monkeypatch):
+    """A transient connection error is retried, then succeeds."""
+    import coding_harness.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "MODEL_RETRY_DELAY", 0.0)
+    calls = []
+
+    class Completions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) < 3:
+                raise _fake_connection_error()
+            return iter(())
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    stream = _create_completion_with_retry(client, "m", [], None)
+    assert list(stream) == []
+    assert len(calls) == 3
+
+
+def test_create_completion_with_retry_gives_up(monkeypatch):
+    import coding_harness.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "MODEL_RETRY_DELAY", 0.0)
+    calls = []
+
+    class Completions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            raise _fake_connection_error()
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    with pytest.raises(APIConnectionError):
+        _create_completion_with_retry(client, "m", [], None)
+    # The first attempt plus MODEL_REQUEST_RETRIES retries.
+    assert len(calls) == 1 + agent_mod.MODEL_REQUEST_RETRIES
+
+
+# --- run_agent: invalid tool arguments ------------------------------------------
+
+
+def test_run_agent_reports_invalid_tool_arguments(capsys, monkeypatch):
+    """Bad tool-call JSON is fed back to the model, not crashing the run."""
+    calls_seen = []
+
+    def stream(client, model, messages, step_timeout=None):
+        calls_seen.append(messages)
+        if len(calls_seen) == 1:
+            return "ok", [{**_tool_call("read_file"), "arguments": "{not json"}], None
+        return "all done", [], None
+
+    monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
+    monkeypatch.setattr(
+        "coding_harness.agent.execute_tool",
+        lambda name, args: ToolExecution(result="x"),
+    )
+    run_agent(FakeClient([]), "m", "task")
+    out = capsys.readouterr().out
+    assert "Bad tool call" in out
+    assert "Done" in out
+    # The error was appended as a tool message for the failed call.
+    tool_msgs = [m for m in calls_seen[1] if m.get("role") == "tool"]
+    assert tool_msgs and "not executed" in tool_msgs[0]["content"]
+
+
+# --- run_agent: Ctrl-C ------------------------------------------------------------
+
+
+def test_run_agent_keyboard_interrupt_stops_cleanly(capsys, monkeypatch):
+    """Ctrl-C during the run ends it with a message, not a traceback."""
+
+    def stream(client, model, messages, step_timeout=None):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("coding_harness.agent._stream_completion", stream)
+    run_agent(FakeClient([]), "m", "task")
+    assert "Interrupted" in capsys.readouterr().out
 
 
 # --- fake clients for the compaction paths -------------------------------------

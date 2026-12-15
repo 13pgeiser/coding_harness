@@ -5,6 +5,7 @@ import json
 import threading
 import time
 
+from openai import APIConnectionError, APIError, APITimeoutError
 from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
@@ -54,6 +55,15 @@ COMPACT_THRESHOLD_FRACTION = 0.8
 # nor the proxy's ``max_model_len`` gives a value; server-side compaction
 # only runs when a limit is known.
 DEFAULT_CONTEXT_LIMIT = 131_072
+
+# How often a failed model request is retried before giving up (the first
+# attempt plus this many retries). A transient proxy hiccup then does not
+# abort the whole run; each retry waits a little while before trying again.
+MODEL_REQUEST_RETRIES = 2
+MODEL_RETRY_DELAY = 2.0
+
+# Seconds to wait for the live spinner ticker thread before abandoning it.
+TICKER_JOIN_TIMEOUT = 2.0
 
 
 class StepTimeout(Exception):
@@ -353,6 +363,46 @@ def _spinner_ticker(status, model, start, step_timeout, stop_event):
             return
 
 
+def _create_completion_with_retry(client, model, messages, step_timeout):
+    """``chat.completions.create`` with retries for transient errors.
+
+    Connection drops, timeouts and 5xx responses are retried up to
+    ``MODEL_REQUEST_RETRIES`` times (with a short delay in between), so a
+    transient proxy hiccup does not abort the whole run. Anything else
+    (bad requests, auth problems, ...) fails immediately.
+    """
+    attempts = 1 + max(0, int(MODEL_REQUEST_RETRIES))
+    for attempt in range(attempts):
+        try:
+            return client.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=tools,
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+        except (APIConnectionError, APITimeoutError) as err:
+            error = err
+            retryable = True
+        except APIError as err:
+            error = err
+            status = getattr(err, "status_code", None)
+            retryable = status is None or (
+                isinstance(status, int) and 500 <= status < 600
+            )
+        else:
+            error = None
+            retryable = False
+        if (not retryable or attempt >= attempts - 1) and error is not None:
+            raise error  # the original error must propagate to the caller
+        delay = MODEL_RETRY_DELAY * (attempt + 1)
+        console.print(
+            f"[yellow]Model request failed ({error}); retrying "
+            f"({attempt + 1}/{attempts - 1}) in {delay:g}s…[/yellow]"
+        )
+        time.sleep(delay)
+
+
 def _stream_completion(client, model, messages, step_timeout=None):
     """Stream one completion from the model.
 
@@ -380,13 +430,7 @@ def _stream_completion(client, model, messages, step_timeout=None):
     ticker.start()
     live = None
     try:
-        stream = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            tools=tools,
-            stream=True,
-            stream_options={"include_usage": True},
-        )
+        stream = _create_completion_with_retry(client, model, messages, step_timeout)
         for chunk in stream:
             if chunk.usage is not None:
                 usage = chunk.usage
@@ -424,10 +468,13 @@ def _stream_completion(client, model, messages, step_timeout=None):
                         entry["arguments"] += tc.function.arguments
     finally:
         stop_spinner.set()
-        ticker.join(timeout=2)
+        ticker.join(timeout=TICKER_JOIN_TIMEOUT)
         spinner.stop()
     if live is not None:
-        live.stop()
+        try:
+            live.stop()
+        except Exception:  # noqa: BLE001, S110 - the live display is best-effort
+            pass  # a broken display must never break the run
         if not console.is_terminal:
             # When piping, the live display does not stay on screen, so
             # print the final reasoning box explicitly (on a real terminal
@@ -438,6 +485,24 @@ def _stream_completion(client, model, messages, step_timeout=None):
         list(tool_calls.values()),
         usage,
     )
+
+
+def parse_tool_arguments(raw) -> dict:
+    """Parse the arguments JSON of a tool call into a dict.
+
+    Invalid JSON, or JSON that is not an object, raises ``ValueError``
+    with a clear message so the caller can feed the problem back to the
+    model instead of crashing.
+    """
+    try:
+        args = json.loads(raw or "{}")
+    except (json.JSONDecodeError, TypeError) as e:
+        raise ValueError(f"tool arguments are not valid JSON: {e}") from e
+    if not isinstance(args, dict):
+        raise ValueError(  # noqa: TRY004 - the message is fed back to the model
+            f"tool arguments must be a JSON object, got {type(args).__name__}."
+        )
+    return args
 
 
 def request_fingerprint(messages) -> str:
@@ -722,116 +787,107 @@ def run_agent(
     # session begins by asking what to do.
     awaiting_input = interactive and not has_task
 
-    while True:
-        # In interactive mode, wait for user input between steps; in
-        # non-interactive runs never block on the user.
-        if interactive and awaiting_input:
-            poll = _poll_user_command(
-                client, model, messages, context_limit, stdin, interactive=True
-            )
-            if poll is True:
+    try:
+        while True:
+            # In interactive mode, wait for user input between steps; in
+            # non-interactive runs never block on the user.
+            if interactive and awaiting_input:
+                poll = _poll_user_command(
+                    client, model, messages, context_limit, stdin, interactive=True
+                )
+                if poll is True:
+                    return
+                if poll is not False:
+                    # A follow-up message was appended; run the next step.
+                    awaiting_input = False
+                else:
+                    # /compact was handled (or an empty line was entered);
+                    # ask the user again.
+                    continue
+
+            step_start = time.monotonic()
+
+            def _remaining(_start=step_start) -> float | None:
+                """Seconds left for this step; None means no timeout."""
+                if not step_timeout or step_timeout <= 0:
+                    return None
+                return max(0.0, step_timeout - (time.monotonic() - _start))
+
+            fingerprint = request_fingerprint(messages)
+            if fingerprint in recent_fingerprints:
+                console.print(
+                    Panel(
+                        "[bold red]Refused:[/bold red] this request is identical to one "
+                        f"of the last {RECENT_REQUEST_WINDOW} requests. The agent appears "
+                        "to be stuck in a loop, so the operation was refused to avoid "
+                        "endless repetition.",
+                        title="Duplicate request",
+                        border_style="red",
+                    )
+                )
                 return
-            if poll is not False:
-                # A follow-up message was appended; run the next step.
-                awaiting_input = False
-            else:
-                # /compact was handled (or an empty line was entered);
-                # ask the user again.
-                continue
 
-        step_start = time.monotonic()
-
-        def _remaining(_start=step_start) -> float | None:
-            """Seconds left for this step; None means no timeout."""
-            if not step_timeout or step_timeout <= 0:
-                return None
-            return max(0.0, step_timeout - (time.monotonic() - _start))
-
-        fingerprint = request_fingerprint(messages)
-        if fingerprint in recent_fingerprints:
+            step += 1
             console.print(
-                Panel(
-                    "[bold red]Refused:[/bold red] this request is identical to one "
-                    f"of the last {RECENT_REQUEST_WINDOW} requests. The agent appears "
-                    "to be stuck in a loop, so the operation was refused to avoid "
-                    "endless repetition.",
-                    title="Duplicate request",
-                    border_style="red",
+                step_header(model, step, prompt_tokens, context_limit, _remaining())
+            )
+            content, tool_calls, usage = _stream_completion(
+                client, model, messages, step_timeout=step_timeout
+            )
+
+            # History verification of the model output: refuse outputs that
+            # repeat one of the recent ones (the request itself may differ,
+            # e.g. because a tool result was appended, yet the model still
+            # produces the same answer, which means it is stuck).
+            output_fp = output_fingerprint(content, tool_calls)
+            if output_fp in recent_output_fingerprints:
+                console.print(
+                    Panel(
+                        "[bold red]Refused:[/bold red] the model's output is identical "
+                        "to one of its last "
+                        f"{RECENT_REQUEST_WINDOW} outputs. The agent appears to be stuck "
+                        "in a loop, so the run was stopped to avoid endless repetition.",
+                        title="Duplicate output",
+                        border_style="red",
+                    )
                 )
-            )
-            return
+                return
 
-        step += 1
-        console.print(
-            step_header(model, step, prompt_tokens, context_limit, _remaining())
-        )
-        content, tool_calls, usage = _stream_completion(
-            client, model, messages, step_timeout=step_timeout
-        )
+            if usage is not None:
+                prompt_tokens = usage.prompt_tokens
 
-        # History verification of the model output: refuse outputs that
-        # repeat one of the recent ones (the request itself may differ,
-        # e.g. because a tool result was appended, yet the model still
-        # produces the same answer, which means it is stuck).
-        output_fp = output_fingerprint(content, tool_calls)
-        if output_fp in recent_output_fingerprints:
-            console.print(
-                Panel(
-                    "[bold red]Refused:[/bold red] the model's output is identical "
-                    "to one of its last "
-                    f"{RECENT_REQUEST_WINDOW} outputs. The agent appears to be stuck "
-                    "in a loop, so the run was stopped to avoid endless repetition.",
-                    title="Duplicate output",
-                    border_style="red",
-                )
-            )
-            return
+            if content:
+                console.print(Panel(content, title="Response", border_style="magenta"))
 
-        if usage is not None:
-            prompt_tokens = usage.prompt_tokens
+            assistant_msg = {"role": "assistant", "content": content or None}
+            if tool_calls:
+                assistant_msg["tool_calls"] = [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                    }
+                    for tc in tool_calls
+                ]
+            messages.append(assistant_msg)
 
-        if content:
-            console.print(Panel(content, title="Response", border_style="magenta"))
+            # Remember this request (the state it was sent from) and this
+            # output for duplicate detection, keeping only the most recent
+            # window of them.
+            recent_fingerprints.append(fingerprint)
+            del recent_fingerprints[:-RECENT_REQUEST_WINDOW]
+            recent_output_fingerprints.append(output_fp)
+            del recent_output_fingerprints[:-RECENT_REQUEST_WINDOW]
 
-        assistant_msg = {"role": "assistant", "content": content or None}
-        if tool_calls:
-            assistant_msg["tool_calls"] = [
-                {
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
-                }
-                for tc in tool_calls
-            ]
-        messages.append(assistant_msg)
+            # If the model didn't call a tool, this turn is finished. Non-
+            # interactive runs end here; interactive ones wait for the user.
+            if not tool_calls:
+                console.print("[bold green][Done][/bold green]")
+                if interactive:
+                    awaiting_input = True
+                    continue
+                return
 
-        # Remember this request (the state it was sent from) and this
-        # output for duplicate detection, keeping only the most recent
-        # window of them.
-        recent_fingerprints.append(fingerprint)
-        del recent_fingerprints[:-RECENT_REQUEST_WINDOW]
-        recent_output_fingerprints.append(output_fp)
-        del recent_output_fingerprints[:-RECENT_REQUEST_WINDOW]
-
-        # If the model didn't call a tool, this turn is finished. Non-
-        # interactive runs end here; interactive ones wait for the user.
-        if not tool_calls:
-            console.print("[bold green][Done][/bold green]")
-            if interactive:
-                awaiting_input = True
-                continue
-            return
-
-        remaining = _remaining()
-        if remaining is not None and remaining <= 0:
-            console.print(
-                f"[bold red][Stopped][/bold red]: Step timed out "
-                f"after {step_timeout:g}s."
-            )
-            return
-
-        # Execute every tool the model requested
-        for tc in tool_calls:
             remaining = _remaining()
             if remaining is not None and remaining <= 0:
                 console.print(
@@ -839,27 +895,60 @@ def run_agent(
                     f"after {step_timeout:g}s."
                 )
                 return
-            func_args = json.loads(tc["arguments"] or "{}")
-            execution = execute_tool(tc["name"], func_args)
-            console.print(
-                render_tool_call(
-                    tc["name"],
-                    func_args,
-                    execution,
-                    is_edit=tc["name"] in ("edit_file", "multi_edit"),
-                )
-            )
-            # Feed the tool output back into the conversation history
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc["id"],
-                    "content": execution.result,
-                }
-            )
 
-        # Compact the conversation when the context grows too large.
-        maybe_compact(client, model, messages, context_limit, prompt_tokens)
+            # Execute every tool the model requested
+            for tc in tool_calls:
+                remaining = _remaining()
+                if remaining is not None and remaining <= 0:
+                    console.print(
+                        f"[bold red][Stopped][/bold red]: Step timed out "
+                        f"after {step_timeout:g}s."
+                    )
+                    return
+                try:
+                    func_args = parse_tool_arguments(tc["arguments"])
+                except ValueError as e:
+                    # Invalid tool arguments: report the problem to the
+                    # model instead of crashing the run.
+                    console.print(f"[bold red][Bad tool call][/bold red]: {e}")
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": (
+                                f"Error: {tc['name']} was not executed: {e}. "
+                                "Please call it again with valid JSON object arguments."
+                            ),
+                        }
+                    )
+                    continue
+                execution = execute_tool(tc["name"], func_args)
+                console.print(
+                    render_tool_call(
+                        tc["name"],
+                        func_args,
+                        execution,
+                        is_edit=tc["name"] in ("edit_file", "multi_edit"),
+                    )
+                )
+                # Feed the tool output back into the conversation history
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "content": execution.result,
+                    }
+                )
+
+            # Compact the conversation when the context grows too large.
+            maybe_compact(client, model, messages, context_limit, prompt_tokens)
+    except KeyboardInterrupt:
+        # Ctrl-C stops the run cleanly instead of dumping a traceback;
+        # any run_shell child process tree is already killed by tools.
+        console.print(
+            "[bold red][Interrupted][/bold red]: run stopped by user (Ctrl-C)."
+        )
+        return
 
 
 def resolve_model(client, model):

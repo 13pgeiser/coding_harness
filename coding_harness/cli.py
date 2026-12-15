@@ -96,6 +96,16 @@ def main():
     )
     model = resolve_model(client, args.model)
     print(f"Using base_url={args.base_url}, model={model}")
+    try:
+        _run(args, client, model)
+    except KeyboardInterrupt:
+        # Stop cleanly (no traceback) when the user presses Ctrl-C.
+        print("Interrupted.")
+        sys.exit(130)
+
+
+def _run(args, client, model):
+    """Dispatch the run mode selected on the command line."""
     if args.prompt is not None:
         # An explicit prompt: non-interactive, execute and exit.
         run_agent(
