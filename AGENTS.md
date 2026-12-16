@@ -6,8 +6,11 @@ Minimal coding harness.
 - A Makefile manages the venv and launches the application:
   - `make run`: creates the venv if needed and starts the application
   - `make setup`: creates the venv if it does not exist
+  - `make check`: installs the dev requirements (if needed) and runs the linters: `ruff check`, `ruff format --check` and `ty check`
   - `make mrproper`: removes the venv
 - Extra CLI arguments can be passed via `ARGS`, e.g. `make run ARGS="--model my-model"`.
+
+Runtime dependencies live in `requirements.txt`, development dependencies (`ruff`, `ty`) in `requirements-dev.txt`.
 
 Command line parameters (via `make run` / `python -m coding_harness`):
 

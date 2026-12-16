@@ -1,7 +1,7 @@
 VENV := venv
 PYTHON := $(VENV)/bin/python
 
-.PHONY: run setup mrproper
+.PHONY: run setup check mrproper
 
 run: setup
 	$(PYTHON) -m coding_harness $(ARGS)
@@ -12,6 +12,12 @@ setup:
 		python3 -m venv $(VENV); \
 		$(VENV)/bin/pip install -r requirements.txt; \
 	fi
+
+check: setup
+	$(VENV)/bin/pip install -q -r requirements-dev.txt
+	$(VENV)/bin/ruff check coding_harness
+	$(VENV)/bin/ruff format --check coding_harness
+	$(VENV)/bin/ty check --python $(VENV) coding_harness
 
 mrproper:
 	rm -rf $(VENV)
