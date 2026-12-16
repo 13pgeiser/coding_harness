@@ -6,11 +6,21 @@ Minimal coding harness.
 - A Makefile manages the venv and launches the application:
   - `make run`: creates the venv if needed and starts the application
   - `make setup`: creates the venv if it does not exist
-  - `make check`: installs the dev requirements (if needed) and runs the linters: `ruff check`, `ruff format --check` and `ty check`
+  - `make check`: installs the dev requirements (if needed), runs the linters
+    (`ruff check`, `ruff format --check` and `ty check`) and runs the unit
+    tests with a coverage report (`pytest` + `pytest-cov`, 100% coverage
+    required; configured in `pytest.ini`)
   - `make mrproper`: removes the venv
 - Extra CLI arguments can be passed via `ARGS`, e.g. `make run ARGS="--model my-model"`.
 
-Runtime dependencies live in `requirements.txt`, development dependencies (`ruff`, `ty`) in `requirements-dev.txt`.
+Runtime dependencies live in `requirements.txt`, development dependencies
+(`pytest`, `pytest-cov`, `ruff`, `ty`) in `requirements-dev.txt`.
+
+## Tests
+
+Unit tests live in `tests/` and use `pytest`. They run with coverage
+(`pytest-cov`, configured in `pytest.ini`) as part of `make check` and must
+keep 100% coverage of the `coding_harness` package.
 
 ## Agent tools
 

@@ -15,9 +15,10 @@ setup:
 
 check: setup
 	$(VENV)/bin/pip install -q -r requirements-dev.txt
-	$(VENV)/bin/ruff check coding_harness
-	$(VENV)/bin/ruff format --check coding_harness
+	$(VENV)/bin/ruff check coding_harness tests
+	$(VENV)/bin/ruff format --check coding_harness tests
 	$(VENV)/bin/ty check --python $(VENV) coding_harness
+	$(VENV)/bin/pytest
 
 mrproper:
 	rm -rf $(VENV)

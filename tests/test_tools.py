@@ -1,0 +1,431 @@
+"""Tests for the low-level helpers and tool implementations in coding_harness.main."""
+
+import subprocess
+from unittest import mock
+
+import pytest
+
+from coding_harness.main import (
+    _read_text_file,
+    _replace_unique,
+    _require,
+    _to_int,
+    _tool_edit_file,
+    _tool_multi_edit,
+    _tool_read_file,
+    _tool_run_shell,
+    _tool_write_file,
+    execute_tool,
+)
+
+# --- _require ---------------------------------------------------------------
+
+
+def test_require_passes_for_strings():
+    _require({"a": "x", "b": "y"}, "a", "b")  # no exception
+
+
+def test_require_missing_argument():
+    with pytest.raises(ValueError, match="missing required argument 'a'"):
+        _require({}, "a")
+
+
+def test_require_non_string_argument():
+    with pytest.raises(TypeError, match="argument 'a' must be a string"):
+        _require({"a": 42}, "a")
+
+
+def test_require_accepts_empty_string():
+    _require({"a": ""}, "a")  # empty strings are still strings
+
+
+# --- _read_text_file --------------------------------------------------------
+
+
+def test_read_text_file_ok(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("hello\nworld\n", encoding="utf-8")
+    assert _read_text_file(str(p)) == "hello\nworld\n"
+
+
+def test_read_text_file_missing(tmp_path):
+    with pytest.raises(ValueError, match="file not found"):
+        _read_text_file(str(tmp_path / "nope.txt"))
+
+
+def test_read_text_file_is_directory(tmp_path):
+    with pytest.raises(ValueError, match="is a directory"):
+        _read_text_file(str(tmp_path))
+
+
+def test_read_text_file_not_utf8(tmp_path):
+    p = tmp_path / "bin.dat"
+    p.write_bytes(b"\xff\xfe\x00invalid utf-8")
+    with pytest.raises(ValueError, match="not valid UTF-8"):
+        _read_text_file(str(p))
+
+
+def test_read_text_file_permission_denied(tmp_path):
+    p = tmp_path / "secret.txt"
+    p.write_text("secret", encoding="utf-8")
+    with (
+        mock.patch("builtins.open", side_effect=PermissionError("nope")),
+        pytest.raises(ValueError, match="permission denied"),
+    ):
+        _read_text_file(str(p))
+
+
+def test_read_text_file_isadirectory_error(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("x", encoding="utf-8")
+    # Defensive branch: open() raising IsADirectoryError for a non-directory path.
+    with (
+        mock.patch("builtins.open", side_effect=IsADirectoryError),
+        pytest.raises(ValueError, match="is a directory"),
+    ):
+        _read_text_file(str(p))
+
+
+# --- _to_int ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value,expected", [(1, 1), ("5", 5), (3.0, 3), (7.9, 7)])
+def test_to_int_valid(value, expected):
+    assert _to_int(value, "x") == expected
+
+
+@pytest.mark.parametrize("value", [True, False, None, [1], {"a": 1}, object()])
+def test_to_int_wrong_type(value):
+    with pytest.raises(TypeError, match="must be an integer"):
+        _to_int(value, "x")
+
+
+@pytest.mark.parametrize("value", ["abc", "1.5", "", "0x1"])
+def test_to_int_unparseable_string(value):
+    with pytest.raises(ValueError, match="must be an integer"):
+        _to_int(value, "x")
+
+
+@pytest.mark.parametrize("value", [0, -1, "0", "-3"])
+def test_to_int_out_of_range(value):
+    with pytest.raises(ValueError, match="must be >= 1"):
+        _to_int(value, "x")
+
+
+# --- _tool_run_shell --------------------------------------------------------
+
+
+def test_run_shell_success():
+    out = _tool_run_shell({"command": "echo hello"})
+    assert "STDOUT:\nhello\n" in out
+    assert "STDERR:\n" in out
+
+
+def test_run_shell_captures_stderr_and_exit_code():
+    out = _tool_run_shell({"command": "echo oops >&2; exit 3"})
+    assert "oops" in out
+
+
+def test_run_shell_missing_command():
+    with pytest.raises(ValueError, match="missing required argument 'command'"):
+        _tool_run_shell({})
+
+
+def test_run_shell_non_string_command():
+    with pytest.raises(TypeError, match="must be a string"):
+        _tool_run_shell({"command": 42})
+
+
+def test_run_shell_timeout_propagates(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd="sleep", timeout=240)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    with pytest.raises(subprocess.TimeoutExpired):
+        _tool_run_shell({"command": "sleep 1000"})
+
+
+def test_run_shell_uses_shell_and_timeout():
+    with mock.patch("coding_harness.main.subprocess.run") as run:
+        _tool_run_shell({"command": "true"})
+    kwargs = run.call_args.kwargs
+    assert kwargs["shell"] is True
+    assert kwargs["timeout"] == 240
+    assert kwargs["capture_output"] is True
+
+
+# --- _tool_write_file -------------------------------------------------------
+
+
+def test_write_file_creates_file(tmp_path):
+    p = tmp_path / "out.txt"
+    msg = _tool_write_file({"path": str(p), "content": "data"})
+    assert p.read_text(encoding="utf-8") == "data"
+    assert msg == f"Successfully wrote to {p}"
+
+
+def test_write_file_overwrites(tmp_path):
+    p = tmp_path / "out.txt"
+    p.write_text("old", encoding="utf-8")
+    _tool_write_file({"path": str(p), "content": "new"})
+    assert p.read_text(encoding="utf-8") == "new"
+
+
+def test_write_file_missing_args(tmp_path):
+    with pytest.raises(ValueError, match="missing required argument 'content'"):
+        _tool_write_file({"path": str(tmp_path / "x")})
+
+
+def test_write_file_bad_path_raises(tmp_path):
+    with pytest.raises(OSError):
+        _tool_write_file(
+            {"path": str(tmp_path / "no" / "such" / "dir" / "f.txt"), "content": "x"}
+        )
+
+
+# --- _tool_read_file --------------------------------------------------------
+
+
+@pytest.fixture()
+def numbered_file(tmp_path):
+    p = tmp_path / "numbers.txt"
+    p.write_text("line1\nline2\nline3\nline4\nline5\n", encoding="utf-8")
+    return str(p)
+
+
+def test_read_file_full(numbered_file):
+    assert _tool_read_file({"path": numbered_file}) == (
+        "line1\nline2\nline3\nline4\nline5\n"
+    )
+
+
+def test_read_file_range(numbered_file):
+    out = _tool_read_file({"path": numbered_file, "start_line": 2, "end_line": 4})
+    assert "lines 2-4 of 5" in out
+    assert "line2\nline3\nline4" in out
+
+
+def test_read_file_start_only(numbered_file):
+    out = _tool_read_file({"path": numbered_file, "start_line": 4})
+    assert "line4\nline5" in out
+
+
+def test_read_file_end_only(numbered_file):
+    out = _tool_read_file({"path": numbered_file, "end_line": 2})
+    assert "line1\nline2" in out
+
+
+def test_read_file_string_line_numbers(numbered_file):
+    out = _tool_read_file({"path": numbered_file, "start_line": "2", "end_line": "3"})
+    assert "line2\nline3" in out
+
+
+def test_read_file_end_beyond_eof_clamped(numbered_file):
+    out = _tool_read_file({"path": numbered_file, "start_line": 4, "end_line": 999})
+    assert "lines 4-5 of 5" in out
+    assert "line5" in out
+
+
+def test_read_file_start_beyond_eof(numbered_file):
+    with pytest.raises(ValueError, match="beyond the end"):
+        _tool_read_file({"path": numbered_file, "start_line": 99})
+
+
+def test_read_file_end_before_start(numbered_file):
+    with pytest.raises(ValueError, match="must not be smaller than start_line"):
+        _tool_read_file({"path": numbered_file, "start_line": 4, "end_line": 2})
+
+
+def test_read_file_invalid_line_number(numbered_file):
+    with pytest.raises(ValueError, match="must be an integer"):
+        _tool_read_file({"path": numbered_file, "start_line": "abc"})
+
+
+def test_read_file_line_zero(numbered_file):
+    with pytest.raises(ValueError, match="must be >= 1"):
+        _tool_read_file({"path": numbered_file, "start_line": 0})
+
+
+def test_read_file_empty_file(tmp_path):
+    p = tmp_path / "empty.txt"
+    p.write_text("", encoding="utf-8")
+    assert _tool_read_file({"path": str(p)}) == ""
+    assert "is empty" in _tool_read_file({"path": str(p), "start_line": 1})
+
+
+def test_read_file_missing_path():
+    with pytest.raises(ValueError, match="missing required argument 'path'"):
+        _tool_read_file({})
+
+
+def test_read_file_missing_file():
+    with pytest.raises(ValueError, match="file not found"):
+        _tool_read_file({"path": "/definitely/does/not/exist.txt"})
+
+
+# --- _replace_unique --------------------------------------------------------
+
+
+def test_replace_unique_ok():
+    assert _replace_unique("abc", "b", "B", "ctx") == "aBc"
+
+
+def test_replace_unique_empty_old_str():
+    with pytest.raises(ValueError, match="must not be empty"):
+        _replace_unique("abc", "", "x", "ctx")
+
+
+def test_replace_unique_not_found():
+    with pytest.raises(ValueError, match="was not found"):
+        _replace_unique("abc", "z", "x", "ctx")
+
+
+def test_replace_unique_ambiguous():
+    with pytest.raises(ValueError, match="occurs 3 times"):
+        _replace_unique("a a a", "a", "b", "ctx")
+
+
+# --- _tool_edit_file --------------------------------------------------------
+
+
+def test_edit_file_ok(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("hello world", encoding="utf-8")
+    msg = _tool_edit_file({"path": str(p), "old_str": "world", "new_str": "there"})
+    assert p.read_text(encoding="utf-8") == "hello there"
+    assert msg == f"Successfully edited {p}"
+
+
+def test_edit_file_not_found_leaves_file_unchanged(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("hello", encoding="utf-8")
+    with pytest.raises(ValueError, match="was not found"):
+        _tool_edit_file({"path": str(p), "old_str": "nope", "new_str": "x"})
+    assert p.read_text(encoding="utf-8") == "hello"
+
+
+def test_edit_file_ambiguous_leaves_file_unchanged(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("aa aa", encoding="utf-8")
+    with pytest.raises(ValueError, match="ambiguous"):
+        _tool_edit_file({"path": str(p), "old_str": "aa", "new_str": "b"})
+    assert p.read_text(encoding="utf-8") == "aa aa"
+
+
+def test_edit_file_missing_args(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required argument 'new_str'"):
+        _tool_edit_file({"path": str(p), "old_str": "x"})
+
+
+# --- _tool_multi_edit -------------------------------------------------------
+
+
+def test_multi_edit_ok(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    msg = _tool_multi_edit(
+        {
+            "path": str(p),
+            "edits": [
+                {"old_str": "alpha", "new_str": "ALPHA"},
+                {"old_str": "beta", "new_str": "BETA"},
+            ],
+        }
+    )
+    assert p.read_text(encoding="utf-8") == "ALPHA\nBETA\ngamma\n"
+    assert "2 edit(s)" in msg
+
+
+def test_multi_edit_edits_applied_in_order(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("a", encoding="utf-8")
+    _tool_multi_edit(
+        {
+            "path": str(p),
+            "edits": [
+                {"old_str": "a", "new_str": "b"},
+                {"old_str": "b", "new_str": "c"},
+            ],
+        }
+    )
+    assert p.read_text(encoding="utf-8") == "c"
+
+
+def test_multi_edit_atomic_on_failure(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("one two three", encoding="utf-8")
+    with pytest.raises(ValueError, match="edit #2"):
+        _tool_multi_edit(
+            {
+                "path": str(p),
+                "edits": [
+                    {"old_str": "one", "new_str": "1"},
+                    {"old_str": "missing", "new_str": "x"},
+                ],
+            }
+        )
+    # First edit must NOT have been written.
+    assert p.read_text(encoding="utf-8") == "one two three"
+
+
+def test_multi_edit_empty_edits_list(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty list"):
+        _tool_multi_edit({"path": str(p), "edits": []})
+
+
+def test_multi_edit_edits_not_a_list(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty list"):
+        _tool_multi_edit({"path": str(p), "edits": "oops"})
+
+
+def test_multi_edit_missing_edits(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required argument 'edits'"):
+        _tool_multi_edit({"path": str(p)})
+
+
+def test_multi_edit_edit_not_an_object(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("x", encoding="utf-8")
+    with pytest.raises(TypeError, match="edit #1 must be an object"):
+        _tool_multi_edit({"path": str(p), "edits": ["nope"]})
+
+
+def test_multi_edit_edit_missing_keys(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required argument 'new_str'"):
+        _tool_multi_edit({"path": str(p), "edits": [{"old_str": "x"}]})
+
+
+# --- execute_tool -----------------------------------------------------------
+
+
+def test_execute_tool_reports_os_errors(tmp_path):
+    p = tmp_path / "no" / "such" / "dir"
+    out = execute_tool("write_file", {"path": str(p / "f.txt"), "content": "x"})
+    assert out.startswith("Error executing write_file:")
+
+
+def test_execute_tool_unknown_tool():
+    out = execute_tool("teleport", {})
+    assert "unknown tool 'teleport'" in out
+    assert "run_shell" in out
+
+
+def test_execute_tool_non_dict_args():
+    out = execute_tool("run_shell", "not a dict")
+    assert "arguments for 'run_shell' must be an object" in out
+
+
+def test_execute_tool_converts_exceptions_to_error_string():
+    out = execute_tool("read_file", {"path": "/no/such/file"})
+    assert out.startswith("Error executing read_file:")
+    assert "file not found" in out
