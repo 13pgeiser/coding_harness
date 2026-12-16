@@ -12,6 +12,16 @@ Minimal coding harness.
 
 Runtime dependencies live in `requirements.txt`, development dependencies (`ruff`, `ty`) in `requirements-dev.txt`.
 
+## Agent tools
+
+The agent (see `coding_harness/main.py`) can use these tools:
+
+- `run_shell`: Execute a shell command.
+- `write_file`: Write or overwrite a file.
+- `read_file`: Read a file, optionally only a line range (`start_line`/`end_line`, 1-based inclusive).
+- `edit_file`: Replace an exact, unique string in a file (`old_str` -> `new_str`).
+- `multi_edit`: Apply several exact-string replacements to one file atomically (all succeed or none are written).
+
 Command line parameters (via `make run` / `python -m coding_harness`):
 
 - `--base-url`: Base URL of the OpenAI-compatible proxy. Default: `http://localhost:9931/v1`
