@@ -115,7 +115,7 @@ def run_agent(client, model, task: str):
     print("\n[Stopped]: Reached maximum steps.")
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Minimal coding agent harness.")
+    parser = argparse.ArgumentParser(prog="coding_harness", description="Minimal coding agent harness.")
     parser.add_argument(
         "--base-url",
         default="http://localhost:9931/v1",
@@ -128,7 +128,7 @@ def parse_args() -> argparse.Namespace:
     )
     return parser.parse_args()
 
-if __name__ == "__main__":
+def main() -> None:
     args = parse_args()
 
     client = OpenAI(
@@ -152,3 +152,7 @@ if __name__ == "__main__":
     prompt += 'Implement TASK.md if it exists.\n'
     print(prompt)
     run_agent(client, model, prompt)
+
+
+if __name__ == "__main__":
+    main()
