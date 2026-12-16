@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import subprocess
@@ -101,9 +102,9 @@ def run_agent(client, model, task: str):
             func_name = tool_call.function.name
             func_args = json.loads(tool_call.function.arguments)
             print(f"[Step {step}] Calling {func_name}({func_args})")
-			
+
             result = execute_tool(func_name, func_args)
-            
+
             # Feed the tool output back into the conversation history
             messages.append({
                 "role": "tool",
@@ -113,17 +114,41 @@ def run_agent(client, model, task: str):
 
     print("\n[Stopped]: Reached maximum steps.")
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Minimal coding agent harness.")
+    parser.add_argument(
+        "--base-url",
+        default="http://localhost:9931/v1",
+        help="Base URL of the OpenAI-compatible proxy (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Model name to use. If not given, the first model provided by the proxy is used.",
+    )
+    return parser.parse_args()
+
 if __name__ == "__main__":
-	print(f'Usage: {sys.argv[0]} <base url> <model>')
-	client = OpenAI(
-		base_url=sys.argv[1],
-		api_key="ignored-locally",
-	)
-	model = sys.argv[2]
-	prompt = f'You are {model}, an expert senior software engineer.\n'
-	prompt += 'Your goal is to provide accurate, production-ready code and concise technical guidance.\n'
-	prompt += f'Current directory: {os.getcwd()}\n'
-	prompt += 'Read AGENTS.md if it exists.\n'
-	prompt += 'Implement TASK.md if it exists.\n'
-	print(prompt)
-	run_agent(client, model, prompt)
+    args = parse_args()
+
+    client = OpenAI(
+        base_url=args.base_url,
+        api_key="ignored-locally",
+    )
+
+    model = args.model
+    if model is None:
+        models = client.models.list()
+        if not models.data:
+            print(f"Error: no models provided by proxy at {args.base_url}", file=sys.stderr)
+            sys.exit(1)
+        model = models.data[0].id
+        print(f"No model given, using first model provided by proxy: {model}")
+
+    prompt = f'You are {model}, an expert senior software engineer.\n'
+    prompt += 'Your goal is to provide accurate, production-ready code and concise technical guidance.\n'
+    prompt += f'Current directory: {os.getcwd()}\n'
+    prompt += 'Read AGENTS.md if it exists.\n'
+    prompt += 'Implement TASK.md if it exists.\n'
+    print(prompt)
+    run_agent(client, model, prompt)
