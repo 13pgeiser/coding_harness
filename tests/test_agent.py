@@ -1,31 +1,61 @@
-"""Tests for the agent loop, CLI parsing and entry point in coding_harness.main."""
+"""Tests for the agent loop, streaming, CLI parsing and entry point."""
 
 import json
 import runpy
 import sys
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
 from coding_harness.main import main, parse_args, run_agent, tools
 
-
-def make_response(content=None, tool_calls=None):
-    """Build a fake chat.completions response."""
-    message = mock.MagicMock()
-    message.content = content
-    message.tool_calls = tool_calls
-    response = mock.MagicMock()
-    response.choices = [mock.MagicMock(message=message)]
-    return response
+# --- fake streaming chunks --------------------------------------------------
 
 
-def make_tool_call(name, arguments, call_id="call_1"):
-    tool_call = mock.MagicMock()
-    tool_call.id = call_id
-    tool_call.function.name = name
-    tool_call.function.arguments = arguments
-    return tool_call
+def make_delta(content=None, reasoning=None, reasoning_only=False, tool_calls=None):
+    delta = SimpleNamespace(content=content, tool_calls=tool_calls)
+    if reasoning is not None:
+        if reasoning_only:
+            delta.reasoning = reasoning
+        else:
+            delta.reasoning_content = reasoning
+    return delta
+
+
+def make_chunk(
+    *,
+    content=None,
+    reasoning=None,
+    reasoning_only=False,
+    tool_calls=None,
+    usage=None,
+    with_choice=True,
+):
+    """Build a fake chat.completion.chunk."""
+    delta = make_delta(content, reasoning, reasoning_only, tool_calls)
+    choice = SimpleNamespace(delta=delta, finish_reason=None)
+    return SimpleNamespace(
+        usage=usage,
+        choices=[choice] if with_choice else [],
+    )
+
+
+def make_usage(prompt_tokens):
+    return SimpleNamespace(prompt_tokens=prompt_tokens)
+
+
+def make_fragment(index, id=None, name=None, arguments=None):
+    return SimpleNamespace(
+        index=index, id=id, function=SimpleNamespace(name=name, arguments=arguments)
+    )
+
+
+def make_client(*streams):
+    """Client whose chat.completions.create returns the given chunk streams."""
+    client = mock.MagicMock()
+    client.chat.completions.create.side_effect = list(streams)
+    return client
 
 
 # --- tool definitions -------------------------------------------------------
@@ -47,45 +77,80 @@ def test_all_tools_have_implementations():
 
 
 def test_run_agent_finishes_without_tool_calls(capsys):
-    client = mock.MagicMock()
-    client.chat.completions.create.return_value = make_response(content="all done")
+    client = make_client(
+        [
+            make_chunk(reasoning="hmm, let me think"),
+            make_chunk(content="all done"),
+            make_chunk(usage=make_usage(42), with_choice=False),
+        ]
+    )
 
     run_agent(client, "test-model", "do the task")
 
-    assert "[Done]: all done" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Step 1" in out
+    assert "Done." in out
+    # Reasoning and the final message are rendered live.
+    assert "hmm, let me think" in out
+    assert "all done" in out
+
     kwargs = client.chat.completions.create.call_args.kwargs
     assert kwargs["model"] == "test-model"
     assert kwargs["tools"] == tools
+    assert kwargs["stream"] is True
+    assert kwargs["stream_options"] == {"include_usage": True}
     messages = kwargs["messages"]
     assert messages[0]["role"] == "system"
     assert messages[1] == {"role": "user", "content": "do the task"}
     # The assistant reply is appended to the history.
     assert client.chat.completions.create.call_count == 1
+    last = messages[-1]
+    assert last["role"] == "assistant"
+    assert last["content"] == "all done"
+
+
+def test_run_agent_reasoning_fallback_attribute(capsys):
+    client = make_client([make_chunk(reasoning="old-style reasoning")])
+    run_agent(client, "m", "task")
+    assert "old-style reasoning" in capsys.readouterr().out
+
+
+def test_run_agent_shows_context_usage(capsys):
+    client = make_client(
+        [
+            make_chunk(tool_calls=[make_fragment(0, "c1", "read_file", "{}")]),
+            make_chunk(usage=make_usage(1000), with_choice=False),
+        ],
+        [make_chunk(content="done")],
+    )
+    run_agent(client, "m", "task", max_context=20000)
+
+    out = capsys.readouterr().out
+    assert "Step 1" in out
+    assert "Step 2 | context 1,000 / 20,000 (5.0%)" in out
 
 
 def test_run_agent_executes_tool_and_feeds_result_back(tmp_path, capsys):
     f = tmp_path / "f.txt"
     f.write_text("hello world", encoding="utf-8")
 
-    client = mock.MagicMock()
-    client.chat.completions.create.side_effect = [
-        make_response(
-            tool_calls=[
-                make_tool_call(
-                    "read_file",
-                    json.dumps({"path": str(f)}),
-                    call_id="abc",
-                )
-            ]
-        ),
-        make_response(content="I have read the file."),
-    ]
+    client = make_client(
+        [
+            make_chunk(
+                tool_calls=[
+                    make_fragment(0, "abc", "read_file", json.dumps({"path": str(f)}))
+                ]
+            ),
+            make_chunk(usage=make_usage(10), with_choice=False),
+        ],
+        [make_chunk(content="I have read the file.")],
+    )
 
     run_agent(client, "m", "task")
 
     out = capsys.readouterr().out
-    assert "Calling read_file" in out
-    assert "[Done]" in out
+    assert "read_file" in out
+    assert "Done." in out
 
     # The tool result message must be fed back into the conversation history.
     second_messages = client.chat.completions.create.call_args.kwargs["messages"]
@@ -95,31 +160,62 @@ def test_run_agent_executes_tool_and_feeds_result_back(tmp_path, capsys):
     assert tool_msg["role"] == "tool"
     assert tool_msg["tool_call_id"] == "abc"
     assert "hello world" in tool_msg["content"]
+    # The assistant message with tool calls is stored in the history.
+    assistant_msg = next(
+        m
+        for m in second_messages
+        if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls")
+    )
+    assert assistant_msg["tool_calls"][0]["id"] == "abc"
+
+
+def test_run_agent_assembles_fragmented_tool_calls(tmp_path, capsys):
+    f = tmp_path / "f.txt"
+    f.write_text("fragmented", encoding="utf-8")
+
+    client = make_client(
+        [
+            make_chunk(
+                tool_calls=[
+                    make_fragment(0, id="call_9", name="read_file", arguments='{"pa')
+                ]
+            ),
+            make_chunk(tool_calls=[make_fragment(0, arguments=f'th": "{f}"}}')]),
+        ],
+        [make_chunk(content="done")],
+    )
+
+    run_agent(client, "m", "task")
+
+    tool_msg = next(
+        m
+        for m in client.chat.completions.create.call_args.kwargs["messages"]
+        if isinstance(m, dict) and m.get("role") == "tool"
+    )
+    assert "fragmented" in tool_msg["content"]
+    assert tool_msg["tool_call_id"] == "call_9"
 
 
 def test_run_agent_handles_multiple_tool_calls(tmp_path, capsys):
-    f = tmp_path / "f.txt"
-    f.write_text("x", encoding="utf-8")
     other = tmp_path / "g.txt"
-
-    client = mock.MagicMock()
-    client.chat.completions.create.side_effect = [
-        make_response(
-            tool_calls=[
-                make_tool_call(
-                    "write_file",
-                    json.dumps({"path": str(other), "content": "new"}),
-                    call_id="1",
-                ),
-                make_tool_call(
-                    "read_file",
-                    json.dumps({"path": str(other)}),
-                    call_id="2",
-                ),
-            ]
-        ),
-        make_response(content="done"),
-    ]
+    client = make_client(
+        [
+            make_chunk(
+                tool_calls=[
+                    make_fragment(
+                        0,
+                        "1",
+                        "write_file",
+                        json.dumps({"path": str(other), "content": "new"}),
+                    ),
+                    make_fragment(
+                        1, "2", "read_file", json.dumps({"path": str(other)})
+                    ),
+                ]
+            ),
+        ],
+        [make_chunk(content="done")],
+    )
 
     run_agent(client, "m", "task")
 
@@ -135,11 +231,10 @@ def test_run_agent_handles_multiple_tool_calls(tmp_path, capsys):
 
 
 def test_run_agent_invalid_json_arguments(capsys):
-    client = mock.MagicMock()
-    client.chat.completions.create.side_effect = [
-        make_response(tool_calls=[make_tool_call("read_file", "{not json")]),
-        make_response(content="done"),
-    ]
+    client = make_client(
+        [make_chunk(tool_calls=[make_fragment(0, arguments="{not json")])],
+        [make_chunk(content="done")],
+    )
 
     run_agent(client, "m", "task")
 
@@ -149,15 +244,18 @@ def test_run_agent_invalid_json_arguments(capsys):
         if isinstance(m, dict) and m.get("role") == "tool"
     )
     assert "not valid JSON" in tool_msg["content"]
-    assert tool_msg["tool_call_id"] == "call_1"
+    assert tool_msg["tool_call_id"] == ""
 
 
 def test_run_agent_reports_unknown_tool(capsys):
-    client = mock.MagicMock()
-    client.chat.completions.create.side_effect = [
-        make_response(tool_calls=[make_tool_call("teleport", "{}")]),
-        make_response(content="done"),
-    ]
+    client = make_client(
+        [
+            make_chunk(
+                tool_calls=[make_fragment(0, id="c", name="teleport", arguments="{}")]
+            )
+        ],
+        [make_chunk(content="done")],
+    )
 
     run_agent(client, "m", "task")
 
@@ -214,16 +312,26 @@ def _run_main(argv, models=None):
     return client, run_agent_mock
 
 
-def test_main_with_explicit_model(capsys):
-    client, run_agent_mock = _run_main(["--model", "my-model"], models=[])
-    client.models.list.assert_not_called()
+def test_main_with_explicit_model_resolves_max_context(capsys):
+    models = [
+        SimpleNamespace(id="other-model", max_model_len=111),
+        SimpleNamespace(id="my-model", max_model_len=222),
+    ]
+    client, run_agent_mock = _run_main(["--model", "my-model"], models=models)
+    run_agent_mock.assert_called_once()
     assert run_agent_mock.call_args.args[0] is client
     assert run_agent_mock.call_args.args[1] == "my-model"
+    assert run_agent_mock.call_args.args[3] == 222
     assert "my-model" in capsys.readouterr().out
 
 
-def test_main_picks_first_model(capsys):
-    first = mock.MagicMock(id="first-model")
+def test_main_explicit_model_unknown_to_proxy():
+    _run_main(["--model", "ghost"], models=[SimpleNamespace(id="x")])
+    # No crash; the context limit simply stays unknown.
+
+
+def test_main_picks_first_model_and_its_context(capsys):
+    first = SimpleNamespace(id="first-model", max_model_len=999)
     _run_main([], models=[first])
     out = capsys.readouterr().out
     assert "first-model" in out

@@ -16,6 +16,22 @@ Minimal coding harness.
 Runtime dependencies live in `requirements.txt`, development dependencies
 (`pytest`, `pytest-cov`, `ruff`, `ty`) in `requirements-dev.txt`.
 
+## Terminal UI
+
+The terminal UI is built with `rich` (see `coding_harness/ui.py`):
+
+- Model completions are streamed: the reasoning is shown live in a yellow
+  box with orange text (keeping only the latest lines that fit the terminal),
+  the reply is shown in a violet box.
+- Tool executions are shown in white boxes: shell `stdout` in green,
+  `stderr` in red; `edit_file`/`multi_edit` show a diff (removed lines on
+  red, added lines on green).
+- A spinner counts the elapsed time while waiting for the model or a tool.
+- The step header shows the context usage (`prompt_tokens` from the proxy)
+  over the model's maximum context (`max_model_len` from the proxy).
+- Tool output display is capped at `MAX_TOOL_LINES` (50) lines; hidden lines
+  are reported. Set `MAX_TOOL_LINES = 0` to display everything.
+
 ## Tests
 
 Unit tests live in `tests/` and use `pytest`. They run with coverage

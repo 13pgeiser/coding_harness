@@ -4,6 +4,7 @@ import subprocess
 from unittest import mock
 
 import pytest
+from rich.panel import Panel
 
 from coding_harness.main import (
     _read_text_file,
@@ -17,6 +18,7 @@ from coding_harness.main import (
     _tool_write_file,
     execute_tool,
 )
+from coding_harness.ui import ToolOutput
 
 # --- _require ---------------------------------------------------------------
 
@@ -117,13 +119,15 @@ def test_to_int_out_of_range(value):
 
 def test_run_shell_success():
     out = _tool_run_shell({"command": "echo hello"})
-    assert "STDOUT:\nhello\n" in out
-    assert "STDERR:\n" in out
+    assert isinstance(out, ToolOutput)
+    assert "STDOUT:\nhello\n" in out.content
+    assert "STDERR:\n" in out.content
+    assert isinstance(out.display, Panel)
 
 
 def test_run_shell_captures_stderr_and_exit_code():
     out = _tool_run_shell({"command": "echo oops >&2; exit 3"})
-    assert "oops" in out
+    assert "oops" in out.content
 
 
 def test_run_shell_missing_command():
@@ -159,9 +163,10 @@ def test_run_shell_uses_shell_and_timeout():
 
 def test_write_file_creates_file(tmp_path):
     p = tmp_path / "out.txt"
-    msg = _tool_write_file({"path": str(p), "content": "data"})
+    out = _tool_write_file({"path": str(p), "content": "data"})
     assert p.read_text(encoding="utf-8") == "data"
-    assert msg == f"Successfully wrote to {p}"
+    assert out.content == f"Successfully wrote to {p}"
+    assert isinstance(out.display, Panel)
 
 
 def test_write_file_overwrites(tmp_path):
@@ -194,36 +199,36 @@ def numbered_file(tmp_path):
 
 
 def test_read_file_full(numbered_file):
-    assert _tool_read_file({"path": numbered_file}) == (
-        "line1\nline2\nline3\nline4\nline5\n"
-    )
+    out = _tool_read_file({"path": numbered_file})
+    assert out.content == "line1\nline2\nline3\nline4\nline5\n"
+    assert isinstance(out.display, Panel)
 
 
 def test_read_file_range(numbered_file):
     out = _tool_read_file({"path": numbered_file, "start_line": 2, "end_line": 4})
-    assert "lines 2-4 of 5" in out
-    assert "line2\nline3\nline4" in out
+    assert "lines 2-4 of 5" in out.content
+    assert "line2\nline3\nline4" in out.content
 
 
 def test_read_file_start_only(numbered_file):
     out = _tool_read_file({"path": numbered_file, "start_line": 4})
-    assert "line4\nline5" in out
+    assert "line4\nline5" in out.content
 
 
 def test_read_file_end_only(numbered_file):
     out = _tool_read_file({"path": numbered_file, "end_line": 2})
-    assert "line1\nline2" in out
+    assert "line1\nline2" in out.content
 
 
 def test_read_file_string_line_numbers(numbered_file):
     out = _tool_read_file({"path": numbered_file, "start_line": "2", "end_line": "3"})
-    assert "line2\nline3" in out
+    assert "line2\nline3" in out.content
 
 
 def test_read_file_end_beyond_eof_clamped(numbered_file):
     out = _tool_read_file({"path": numbered_file, "start_line": 4, "end_line": 999})
-    assert "lines 4-5 of 5" in out
-    assert "line5" in out
+    assert "lines 4-5 of 5" in out.content
+    assert "line5" in out.content
 
 
 def test_read_file_start_beyond_eof(numbered_file):
@@ -249,8 +254,10 @@ def test_read_file_line_zero(numbered_file):
 def test_read_file_empty_file(tmp_path):
     p = tmp_path / "empty.txt"
     p.write_text("", encoding="utf-8")
-    assert _tool_read_file({"path": str(p)}) == ""
-    assert "is empty" in _tool_read_file({"path": str(p), "start_line": 1})
+    assert _tool_read_file({"path": str(p)}).content == ""
+    out = _tool_read_file({"path": str(p), "start_line": 1})
+    assert "is empty" in out.content
+    assert isinstance(out.display, Panel)
 
 
 def test_read_file_missing_path():
@@ -291,9 +298,13 @@ def test_replace_unique_ambiguous():
 def test_edit_file_ok(tmp_path):
     p = tmp_path / "f.txt"
     p.write_text("hello world", encoding="utf-8")
-    msg = _tool_edit_file({"path": str(p), "old_str": "world", "new_str": "there"})
+    out = _tool_edit_file({"path": str(p), "old_str": "world", "new_str": "there"})
     assert p.read_text(encoding="utf-8") == "hello there"
-    assert msg == f"Successfully edited {p}"
+    assert out.content == f"Successfully edited {p}"
+    # The display must be a diff of the change.
+    diff = str(out.display.renderable.plain)
+    assert "-hello world" in diff
+    assert "+hello there" in diff
 
 
 def test_edit_file_not_found_leaves_file_unchanged(tmp_path):
@@ -325,7 +336,7 @@ def test_edit_file_missing_args(tmp_path):
 def test_multi_edit_ok(tmp_path):
     p = tmp_path / "f.txt"
     p.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
-    msg = _tool_multi_edit(
+    out = _tool_multi_edit(
         {
             "path": str(p),
             "edits": [
@@ -335,7 +346,8 @@ def test_multi_edit_ok(tmp_path):
         }
     )
     assert p.read_text(encoding="utf-8") == "ALPHA\nBETA\ngamma\n"
-    assert "2 edit(s)" in msg
+    assert "2 edit(s)" in out.content
+    assert isinstance(out.display, Panel)
 
 
 def test_multi_edit_edits_applied_in_order(tmp_path):
@@ -411,21 +423,22 @@ def test_multi_edit_edit_missing_keys(tmp_path):
 def test_execute_tool_reports_os_errors(tmp_path):
     p = tmp_path / "no" / "such" / "dir"
     out = execute_tool("write_file", {"path": str(p / "f.txt"), "content": "x"})
-    assert out.startswith("Error executing write_file:")
+    assert out.content.startswith("Error executing write_file:")
+    assert out.display is None
 
 
 def test_execute_tool_unknown_tool():
     out = execute_tool("teleport", {})
-    assert "unknown tool 'teleport'" in out
-    assert "run_shell" in out
+    assert "unknown tool 'teleport'" in out.content
+    assert "run_shell" in out.content
 
 
 def test_execute_tool_non_dict_args():
     out = execute_tool("run_shell", "not a dict")
-    assert "arguments for 'run_shell' must be an object" in out
+    assert "arguments for 'run_shell' must be an object" in out.content
 
 
 def test_execute_tool_converts_exceptions_to_error_string():
     out = execute_tool("read_file", {"path": "/no/such/file"})
-    assert out.startswith("Error executing read_file:")
-    assert "file not found" in out
+    assert out.content.startswith("Error executing read_file:")
+    assert "file not found" in out.content

@@ -7,6 +7,9 @@ from typing import Any
 
 from openai import OpenAI
 
+from coding_harness import ui
+from coding_harness.ui import ToolOutput
+
 # 1. Define the tools the agent can use
 tools: list[dict[str, Any]] = [
     {
@@ -178,7 +181,7 @@ def _to_int(value, name: str) -> int:
     return result
 
 
-def _tool_run_shell(args: dict) -> str:
+def _tool_run_shell(args: dict) -> ToolOutput:
     _require(args, "command")
     res = subprocess.run(
         args["command"],
@@ -188,17 +191,21 @@ def _tool_run_shell(args: dict) -> str:
         text=True,
         timeout=240,
     )
-    return f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    return ToolOutput(
+        content=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+        display=ui.shell_panel(res.stdout, res.stderr),
+    )
 
 
-def _tool_write_file(args: dict) -> str:
+def _tool_write_file(args: dict) -> ToolOutput:
     _require(args, "path", "content")
     with open(args["path"], "w", encoding="utf-8") as f:
         f.write(args["content"])
-    return f"Successfully wrote to {args['path']}"
+    message = f"Successfully wrote to {args['path']}"
+    return ToolOutput(content=message, display=ui.tool_panel(message, "write_file"))
 
 
-def _tool_read_file(args: dict) -> str:
+def _tool_read_file(args: dict) -> ToolOutput:
     _require(args, "path")
     path = args["path"]
     content = _read_text_file(path)
@@ -206,12 +213,18 @@ def _tool_read_file(args: dict) -> str:
     start_line = args.get("start_line")
     end_line = args.get("end_line")
     if start_line is None and end_line is None:
-        return content
+        return ToolOutput(
+            content=content,
+            display=ui.tool_panel(content, f"read_file: {path}"),
+        )
 
     lines = content.splitlines(keepends=True)
     total = len(lines)
     if total == 0:
-        return f"Error: file '{path}' is empty"
+        message = f"Error: file '{path}' is empty"
+        return ToolOutput(
+            content=message, display=ui.error_panel(message, f"read_file: {path}")
+        )
 
     start = 1 if start_line is None else _to_int(start_line, "start_line")
     end = total if end_line is None else _to_int(end_line, "end_line")
@@ -225,7 +238,10 @@ def _tool_read_file(args: dict) -> str:
     end = min(end, total)
 
     selected = "".join(lines[start - 1 : end])
-    return f"File '{path}', lines {start}-{end} of {total}:\n{selected}"
+    return ToolOutput(
+        content=f"File '{path}', lines {start}-{end} of {total}:\n{selected}",
+        display=ui.tool_panel(selected, f"read_file: {path}"),
+    )
 
 
 def _replace_unique(content: str, old_str: str, new_str: str, context: str) -> str:
@@ -247,7 +263,7 @@ def _replace_unique(content: str, old_str: str, new_str: str, context: str) -> s
     return content.replace(old_str, new_str, 1)
 
 
-def _tool_edit_file(args: dict) -> str:
+def _tool_edit_file(args: dict) -> ToolOutput:
     _require(args, "path", "old_str", "new_str")
     path = args["path"]
     content = _read_text_file(path)
@@ -256,10 +272,13 @@ def _tool_edit_file(args: dict) -> str:
     )
     with open(path, "w", encoding="utf-8") as f:
         f.write(new_content)
-    return f"Successfully edited {path}"
+    return ToolOutput(
+        content=f"Successfully edited {path}",
+        display=ui.render_diff(content, new_content, f"edit_file: {path}"),
+    )
 
 
-def _tool_multi_edit(args: dict) -> str:
+def _tool_multi_edit(args: dict) -> ToolOutput:
     _require(args, "path")
     path = args["path"]
     if "edits" not in args:
@@ -274,7 +293,8 @@ def _tool_multi_edit(args: dict) -> str:
             )
         _require(edit, "old_str", "new_str")
 
-    content = _read_text_file(path)
+    old_content = _read_text_file(path)
+    content = old_content
     # Apply all edits in memory first; write only if every edit succeeds.
     for i, edit in enumerate(edits):
         content = _replace_unique(
@@ -285,7 +305,10 @@ def _tool_multi_edit(args: dict) -> str:
         )
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
-    return f"Successfully applied {len(edits)} edit(s) to {path}"
+    return ToolOutput(
+        content=f"Successfully applied {len(edits)} edit(s) to {path}",
+        display=ui.render_diff(old_content, content, f"multi_edit: {path}"),
+    )
 
 
 _TOOL_FUNCTIONS = {
@@ -297,21 +320,124 @@ _TOOL_FUNCTIONS = {
 }
 
 
-def execute_tool(name: str, args: dict) -> str:
+def execute_tool(name: str, args: dict) -> ToolOutput:
     try:
         func = _TOOL_FUNCTIONS.get(name)
         if func is None:
             known = ", ".join(_TOOL_FUNCTIONS)
-            return f"Error: unknown tool '{name}'. Known tools: {known}"
+            return ToolOutput(
+                content=f"Error: unknown tool '{name}'. Known tools: {known}"
+            )
         if not isinstance(args, dict):
-            return f"Error: arguments for '{name}' must be an object"
+            return ToolOutput(
+                content=f"Error: arguments for '{name}' must be an object"
+            )
         return func(args)
     except Exception as e:  # noqa: BLE001 - tool failures are reported back to the model
-        return f"Error executing {name}: {e!s}"
+        return ToolOutput(content=f"Error executing {name}: {e!s}")
 
 
-# 3. The Agent Loop
-def run_agent(client, model, task: str):
+# 3. Streaming and tool execution
+def _stream_completion(client, model: str, messages: list):
+    """Stream one completion, rendering reasoning and the reply live.
+
+    Returns ``(content, tool_calls, prompt_tokens)`` where ``tool_calls`` is
+    a list of assembled assistant tool-call dicts.
+    """
+    reasoning = ""
+    content = ""
+    tool_calls: dict[int, dict] = {}
+    prompt_tokens = None
+
+    spinner = ui.ElapsedSpinner("Waiting for model")
+    spinner.start()
+    reasoning_live = ui.LiveUpdate(ui.reasoning_panel)
+    content_live: ui.LiveUpdate | None = None
+
+    stream = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        tools=tools,
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    try:
+        for chunk in stream:
+            if chunk.usage is not None:
+                prompt_tokens = chunk.usage.prompt_tokens
+            for choice in chunk.choices or []:
+                delta = choice.delta
+                reasoning_delta = getattr(delta, "reasoning_content", None) or getattr(
+                    delta, "reasoning", None
+                )
+                if reasoning_delta:
+                    spinner.stop()
+                    reasoning += reasoning_delta
+                    reasoning_live.update(reasoning)
+                if delta.content:
+                    spinner.stop()
+                    reasoning_live.stop()
+                    if content_live is None:
+                        content_live = ui.LiveUpdate(
+                            lambda text: ui.message_panel(text)
+                        )
+                    content += delta.content
+                    content_live.update(content)
+                for fragment in delta.tool_calls or []:
+                    spinner.stop()
+                    entry = tool_calls.setdefault(
+                        fragment.index,
+                        {
+                            "id": "",
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                    if fragment.id:
+                        entry["id"] = fragment.id
+                    function = fragment.function
+                    if function is not None:
+                        if function.name:
+                            entry["function"]["name"] += function.name
+                        if function.arguments:
+                            entry["function"]["arguments"] += function.arguments
+    finally:
+        spinner.stop()
+        reasoning_live.stop()
+        if content_live is not None:
+            content_live.stop()
+
+    assembled = [tool_calls[i] for i in sorted(tool_calls)]
+    return content or None, assembled, prompt_tokens
+
+
+def _run_tool_call(tool_call: dict, messages: list) -> None:
+    """Execute one assistant tool call and feed the result back into messages."""
+    name = tool_call["function"]["name"]
+    arguments = tool_call["function"]["arguments"]
+    ui.CONSOLE.print(f"{name}({arguments})", markup=False)
+    try:
+        func_args = json.loads(arguments)
+    except json.JSONDecodeError:
+        output = ToolOutput(
+            content=(f"Error: arguments for '{name}' are not valid JSON: {arguments!r}")
+        )
+    else:
+        with ui.ElapsedSpinner(f"Waiting for {name}"):
+            output = execute_tool(name, func_args)
+
+    if output.display is not None:
+        ui.CONSOLE.print(output.display)
+    else:
+        ui.CONSOLE.print(ui.error_panel(output.content, name))
+
+    messages.append(
+        {"role": "tool", "tool_call_id": tool_call["id"], "content": output.content}
+    )
+
+
+# 4. The agent loop
+def run_agent(client, model, task: str, max_context: int | None = None):
     messages = [
         {
             "role": "system",
@@ -320,53 +446,32 @@ def run_agent(client, model, task: str):
         {"role": "user", "content": task},
     ]
     step = 0
+    context_tokens: int | None = None
     while True:
         step += 1
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            tools=tools,
+        title = f"Step {step}"
+        if context_tokens is not None and max_context:
+            title += (
+                f" | context {context_tokens:,} / {max_context:,}"
+                f" ({context_tokens / max_context:.1%})"
+            )
+        ui.CONSOLE.print(f"[bold cyan]{title}[/bold cyan]")
+
+        content, tool_calls, prompt_tokens = _stream_completion(client, model, messages)
+        if prompt_tokens is not None:
+            context_tokens = prompt_tokens
+        messages.append(
+            {"role": "assistant", "content": content, "tool_calls": tool_calls or None}
         )
 
-        msg = response.choices[0].message
-        messages.append(msg)
-
         # If the model didn't call a tool, it's finished and replying to the user
-        if not msg.tool_calls:
-            print(f"\n[Done]: {msg.content}")
+        if not tool_calls:
+            ui.CONSOLE.print("[bold green]Done.[/bold green]")
             return
 
         # Execute every tool the model requested
-        for tool_call in msg.tool_calls:
-            func_name = tool_call.function.name
-            try:
-                func_args = json.loads(tool_call.function.arguments)
-            except json.JSONDecodeError:
-                func_args = {}
-                result = (
-                    f"Error: arguments for '{func_name}' are not valid JSON: "
-                    f"{tool_call.function.arguments!r}"
-                )
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": result,
-                    }
-                )
-                continue
-            print(f"[Step {step}] Calling {func_name}({func_args})")
-
-            result = execute_tool(func_name, func_args)
-
-            # Feed the tool output back into the conversation history
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": result,
-                }
-            )
+        for tool_call in tool_calls:
+            _run_tool_call(tool_call, messages)
 
 
 def parse_args() -> argparse.Namespace:
@@ -394,9 +499,9 @@ def main() -> None:
         api_key="ignored-locally",
     )
 
-    model = args.model
-    if model is None:
-        models = client.models.list()
+    models = client.models.list()
+    max_context = None
+    if args.model is None:
         if not models.data:
             print(
                 f"Error: no models provided by proxy at {args.base_url}",
@@ -404,7 +509,14 @@ def main() -> None:
             )
             sys.exit(1)
         model = models.data[0].id
+        max_context = getattr(models.data[0], "max_model_len", None)
         print(f"No model given, using first model provided by proxy: {model}")
+    else:
+        model = args.model
+        for entry in models.data:
+            if entry.id == model:
+                max_context = getattr(entry, "max_model_len", None)
+                break
 
     tool_names = [tool["function"]["name"] for tool in tools]
     prompt = f"You are {model}, an expert senior software engineer.\n"
@@ -413,8 +525,8 @@ def main() -> None:
     prompt += f"You can use the following tools: {', '.join(tool_names)}\n"
     prompt += "Read AGENTS.md if it exists.\n"
     prompt += "Implement TASK.md if it exists.\n"
-    print(prompt)
-    run_agent(client, model, prompt)
+    ui.CONSOLE.print(prompt)
+    run_agent(client, model, prompt, max_context)
 
 
 if __name__ == "__main__":
