@@ -437,14 +437,12 @@ def _run_tool_call(tool_call: dict, messages: list) -> None:
 
 
 # 4. The agent loop
-def run_agent(client, model, task: str, max_context: int | None = None):
-    messages = [
-        {
-            "role": "system",
-            "content": "You are an autonomous coding agent. Use the provided tools to write, test, and debug code until the user's task is fully verified.",
-        },
-        {"role": "user", "content": task},
-    ]
+def run_agent(client, model, messages: list, max_context: int | None = None) -> None:
+    """Run the agent until the model stops calling tools.
+
+    ``messages`` is the conversation history (in place); it is extended with
+    the assistant and tool messages so it can be reused for follow-ups.
+    """
     step = 0
     context_tokens: int | None = None
     while True:
@@ -500,7 +498,43 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Model name to use. If not given, the first model provided by the proxy is used.",
     )
+    parser.add_argument(
+        "--prompt",
+        default=None,
+        help="Initial prompt for the agent. If not given, the agent asks for "
+        "it interactively (when stdin is a terminal).",
+    )
+    parser.add_argument(
+        "--exit",
+        action="store_true",
+        help="Exit when the model has finished the task instead of asking "
+        "for a follow-up prompt.",
+    )
     return parser.parse_args()
+
+
+def _ask_multiline(prompt: str) -> str:
+    """Read a (multi-line) prompt from stdin; an empty line ends the input."""
+    lines: list[str] = []
+    while True:
+        try:
+            line = input(prompt if not lines else "... ")
+        except EOFError:
+            break
+        if not line:
+            break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _ask_prompt() -> str:
+    """Get the initial prompt: --prompt, interactive input, or TASK.md."""
+    if sys.stdin.isatty():
+        return _ask_multiline("prompt (empty line to finish):")
+    data = sys.stdin.read()
+    if data.strip():
+        return data
+    return "Implement TASK.md\n" if os.path.exists("TASK.md") else ""
 
 
 def main() -> None:
@@ -536,11 +570,42 @@ def main() -> None:
     prompt += f"Current directory: {os.getcwd()}\n"
     prompt += f"You can use the following tools: {', '.join(tool_names)}\n"
     prompt += "Read AGENTS.md if it exists.\n"
-    prompt += "Implement TASK.md if it exists.\n"
+    if os.path.exists("TASK.md"):
+        prompt += "Implement TASK.md\n"
+
+    extra = args.prompt if args.prompt is not None else _ask_prompt()
+    if extra:
+        prompt += extra + "\n"
+
     if not is_docker():
         ui.CONSOLE.print(ui.docker_banner())
     ui.CONSOLE.print(prompt)
-    run_agent(client, model, prompt, max_context)
+
+    messages = [
+        {
+            "role": "system",
+            "content": "You are an autonomous coding agent. Use the provided tools to write, test, and debug code until the user's task is fully verified.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    run_agent(client, model, messages, max_context)
+
+    while not args.exit:
+        try:
+            command = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not command:
+            continue
+        if command.startswith("/"):
+            if command == "/exit":
+                break
+            ui.CONSOLE.print(
+                f"[red]Unknown command '{command}'. Type /exit to quit.[/red]"
+            )
+            continue
+        messages.append({"role": "user", "content": command})
+        run_agent(client, model, messages, max_context)
 
 
 if __name__ == "__main__":

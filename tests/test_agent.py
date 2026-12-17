@@ -85,7 +85,7 @@ def test_run_agent_finishes_without_tool_calls(capsys):
         ]
     )
 
-    run_agent(client, "test-model", "do the task")
+    run_agent(client, "test-model", [{"role": "user", "content": "do the task"}])
 
     out = capsys.readouterr().out
     assert "Step 1" in out
@@ -100,8 +100,8 @@ def test_run_agent_finishes_without_tool_calls(capsys):
     assert kwargs["stream"] is True
     assert kwargs["stream_options"] == {"include_usage": True}
     messages = kwargs["messages"]
-    assert messages[0]["role"] == "system"
-    assert messages[1] == {"role": "user", "content": "do the task"}
+    assert messages[0]["role"] == "user"
+    assert messages[0]["content"] == "do the task"
     # The assistant reply is appended to the history.
     assert client.chat.completions.create.call_count == 1
     last = messages[-1]
@@ -111,7 +111,7 @@ def test_run_agent_finishes_without_tool_calls(capsys):
 
 def test_run_agent_reasoning_fallback_attribute(capsys):
     client = make_client([make_chunk(reasoning="old-style reasoning")])
-    run_agent(client, "m", "task")
+    run_agent(client, "m", [{"role": "user", "content": "task"}])
     assert "old-style reasoning" in capsys.readouterr().out
 
 
@@ -123,7 +123,7 @@ def test_run_agent_shows_context_usage(capsys):
         ],
         [make_chunk(content="done")],
     )
-    run_agent(client, "m", "task", max_context=20000)
+    run_agent(client, "m", [{"role": "user", "content": "task"}], max_context=20000)
 
     out = capsys.readouterr().out
     assert "Step 1" in out
@@ -146,7 +146,7 @@ def test_run_agent_executes_tool_and_feeds_result_back(tmp_path, capsys):
         [make_chunk(content="I have read the file.")],
     )
 
-    run_agent(client, "m", "task")
+    run_agent(client, "m", [{"role": "user", "content": "task"}])
 
     out = capsys.readouterr().out
     assert "read_file" in out
@@ -185,7 +185,7 @@ def test_run_agent_assembles_fragmented_tool_calls(tmp_path, capsys):
         [make_chunk(content="done")],
     )
 
-    run_agent(client, "m", "task")
+    run_agent(client, "m", [{"role": "user", "content": "task"}])
 
     tool_msg = next(
         m
@@ -217,7 +217,7 @@ def test_run_agent_handles_multiple_tool_calls(tmp_path, capsys):
         [make_chunk(content="done")],
     )
 
-    run_agent(client, "m", "task")
+    run_agent(client, "m", [{"role": "user", "content": "task"}])
 
     assert other.read_text(encoding="utf-8") == "new"
     tool_messages = [
@@ -236,7 +236,7 @@ def test_run_agent_invalid_json_arguments(capsys):
         [make_chunk(content="done")],
     )
 
-    run_agent(client, "m", "task")
+    run_agent(client, "m", [{"role": "user", "content": "task"}])
 
     tool_msg = next(
         m
@@ -257,7 +257,7 @@ def test_run_agent_reports_unknown_tool(capsys):
         [make_chunk(content="done")],
     )
 
-    run_agent(client, "m", "task")
+    run_agent(client, "m", [{"role": "user", "content": "task"}])
 
     tool_msg = next(
         m
@@ -275,6 +275,8 @@ def test_parse_args_defaults():
         args = parse_args()
     assert args.base_url == "http://localhost:9931/v1"
     assert args.model is None
+    assert args.prompt is None
+    assert args.exit is False
 
 
 def test_parse_args_overrides():
@@ -284,6 +286,15 @@ def test_parse_args_overrides():
         args = parse_args()
     assert args.base_url == "http://x/v1"
     assert args.model == "m"
+
+
+def test_parse_args_prompt_and_exit():
+    with mock.patch.object(
+        sys, "argv", ["coding_harness", "--prompt", "hello", "--exit"]
+    ):
+        args = parse_args()
+    assert args.prompt == "hello"
+    assert args.exit is True
 
 
 def test_parse_args_help_exits(capsys):
@@ -299,12 +310,42 @@ def test_parse_args_help_exits(capsys):
 # --- main -------------------------------------------------------------------
 
 
-def _run_main(argv, models=None):
-    """Run main() with OpenAI and run_agent patched. Returns the mock client."""
+class _FakeStdin:
+    """Minimal stdin stand-in: ``input()`` calls readline(), not isatty()."""
+
+    def __init__(self, inputs=(), is_tty=False, read_data=""):
+        self._inputs = iter(inputs)
+        self._is_tty = is_tty
+        self._read_data = read_data
+
+    def isatty(self):
+        return self._is_tty
+
+    def read(self):
+        return self._read_data
+
+    def readline(self):
+        try:
+            nxt = next(self._inputs)
+        except StopIteration:
+            raise EOFError("EOF when reading a line") from None
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt + "\n"
+
+
+def _run_main(argv, models=None, inputs=None):
+    """Run main() with OpenAI and run_agent patched. Returns the mock client.
+
+    ``inputs`` is fed to the follow-up prompt loop (one entry per input();
+    exceptions such as EOFError are raised).
+    """
     client = mock.MagicMock()
     client.models.list.return_value = mock.MagicMock(data=models or [])
+    stdin = _FakeStdin(inputs=inputs or [])
     with (
         mock.patch.object(sys, "argv", ["coding_harness"] + argv),
+        mock.patch.object(sys, "stdin", stdin),
         mock.patch("coding_harness.main.OpenAI", return_value=client),
         mock.patch("coding_harness.main.run_agent") as run_agent_mock,
     ):
@@ -317,7 +358,9 @@ def test_main_with_explicit_model_resolves_max_context(capsys):
         SimpleNamespace(id="other-model", max_model_len=111),
         SimpleNamespace(id="my-model", max_model_len=222),
     ]
-    client, run_agent_mock = _run_main(["--model", "my-model"], models=models)
+    client, run_agent_mock = _run_main(
+        ["--model", "my-model", "--prompt", "p"], models=models
+    )
     run_agent_mock.assert_called_once()
     assert run_agent_mock.call_args.args[0] is client
     assert run_agent_mock.call_args.args[1] == "my-model"
@@ -326,13 +369,13 @@ def test_main_with_explicit_model_resolves_max_context(capsys):
 
 
 def test_main_explicit_model_unknown_to_proxy():
-    _run_main(["--model", "ghost"], models=[SimpleNamespace(id="x")])
+    _run_main(["--model", "ghost", "--prompt", "p"], models=[SimpleNamespace(id="x")])
     # No crash; the context limit simply stays unknown.
 
 
 def test_main_picks_first_model_and_its_context(capsys):
     first = SimpleNamespace(id="first-model", max_model_len=999)
-    _run_main([], models=[first])
+    _run_main(["--prompt", "p"], models=[first])
     out = capsys.readouterr().out
     assert "first-model" in out
     assert "No model given" in out
@@ -352,7 +395,12 @@ def test_main_no_models_exits():
 
 def test_main_configures_openai_client():
     with (
-        mock.patch.object(sys, "argv", ["coding_harness", "--base-url", "http://x/v1"]),
+        mock.patch.object(
+            sys,
+            "argv",
+            ["coding_harness", "--base-url", "http://x/v1", "--prompt", "p"],
+        ),
+        mock.patch.object(sys, "stdin", _FakeStdin()),
         mock.patch("coding_harness.main.OpenAI") as openai,
         mock.patch("coding_harness.main.run_agent", return_value=None),
     ):
@@ -366,7 +414,8 @@ def test_main_configures_openai_client():
 def test_module_entry_point():
     """`python -m coding_harness` must work (covers __main__.py and main's block)."""
     with (
-        mock.patch.object(sys, "argv", ["coding_harness", "--model", "m"]),
+        mock.patch.object(sys, "argv", ["coding_harness", "--model", "m", "--exit"]),
+        mock.patch.object(sys, "stdin", _FakeStdin()),
         mock.patch("coding_harness.main.OpenAI"),
         mock.patch("coding_harness.main.run_agent") as run_agent_mock,
     ):
@@ -450,7 +499,8 @@ def test_is_docker_tolerates_missing_cgroup(monkeypatch):
 def test_main_warns_outside_docker(capsys):
     models = [SimpleNamespace(id="m", max_model_len=10)]
     with (
-        mock.patch.object(sys, "argv", ["coding_harness"]),
+        mock.patch.object(sys, "argv", ["coding_harness", "--prompt", "p"]),
+        mock.patch.object(sys, "stdin", _FakeStdin()),
         mock.patch("coding_harness.main.OpenAI") as openai,
         mock.patch("coding_harness.main.run_agent"),
         mock.patch("coding_harness.main.is_docker", return_value=False),
@@ -464,7 +514,8 @@ def test_main_warns_outside_docker(capsys):
 def test_main_no_banner_inside_docker(capsys):
     models = [SimpleNamespace(id="m", max_model_len=10)]
     with (
-        mock.patch.object(sys, "argv", ["coding_harness"]),
+        mock.patch.object(sys, "argv", ["coding_harness", "--prompt", "p"]),
+        mock.patch.object(sys, "stdin", _FakeStdin()),
         mock.patch("coding_harness.main.OpenAI") as openai,
         mock.patch("coding_harness.main.run_agent"),
         mock.patch("coding_harness.main.is_docker", return_value=True),
@@ -473,3 +524,139 @@ def test_main_no_banner_inside_docker(capsys):
         client.models.list.return_value = mock.MagicMock(data=models)
         main()
     assert "not running inside a Docker container" not in capsys.readouterr().out
+
+
+# --- prompt handling ---------------------------------------------------------
+
+
+def _run_main_real(argv, models=None):
+    """Run main() with only OpenAI and run_agent patched (input builtins kept)."""
+    client = mock.MagicMock()
+    client.models.list.return_value = mock.MagicMock(data=models or [])
+    with (
+        mock.patch.object(sys, "argv", ["coding_harness"] + argv),
+        mock.patch("coding_harness.main.OpenAI", return_value=client),
+        mock.patch("coding_harness.main.run_agent"),
+    ):
+        main()
+    return client
+
+
+def test_ask_prompt_tty_asks_multiline(monkeypatch):
+    from coding_harness.main import _ask_prompt
+
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(is_tty=True))
+    answers = iter(["line one", "line two", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    assert _ask_prompt() == "line one\nline two"
+
+
+def test_ask_prompt_reads_piped_stdin(monkeypatch):
+    from coding_harness.main import _ask_prompt
+
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(read_data="piped prompt"))
+    assert _ask_prompt() == "piped prompt"
+
+
+def test_ask_prompt_empty_stdin_falls_back_to_task_md(monkeypatch, tmp_path):
+    from coding_harness.main import _ask_prompt
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(read_data="   "))
+    assert _ask_prompt() == ""
+
+    (tmp_path / "TASK.md").write_text("do it", encoding="utf-8")
+    assert _ask_prompt() == "Implement TASK.md\n"
+
+
+def test_main_prompts_interactively_on_tty(monkeypatch, capsys):
+    prompts = []
+
+    def fake_input(prompt=""):
+        prompts.append(prompt)
+        if prompt.startswith("prompt"):
+            return "typed task"
+        raise EOFError  # ends the interactive loop
+
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(is_tty=True))
+    monkeypatch.setattr("builtins.input", fake_input)
+    _run_main_real(["--model", "m"], models=[SimpleNamespace(id="m")])
+    out = capsys.readouterr().out
+    assert prompts and prompts[0] == "prompt (empty line to finish):"
+    assert "typed task" in out
+
+
+def test_main_prompt_from_command_line(capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # no TASK.md here
+    _, run_agent_mock = _run_main(["--model", "m", "--prompt", "my task"], models=[])
+    prompt = run_agent_mock.call_args.args[2][1]["content"]
+    assert "my task" in prompt
+    assert "Implement TASK.md" not in prompt
+
+
+def test_main_prompt_mentions_task_md_only_if_present(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "TASK.md").write_text("do it", encoding="utf-8")
+    _, run_agent_mock = _run_main(["--model", "m", "--prompt", "x"], models=[])
+    prompt = run_agent_mock.call_args.args[2][1]["content"]
+    assert prompt.endswith("Implement TASK.md\nx\n")
+
+    monkeypatch.chdir("/")
+    _, run_agent_mock = _run_main(["--model", "m", "--prompt", "x"], models=[])
+    prompt = run_agent_mock.call_args.args[2][1]["content"]
+    assert "Implement TASK.md" not in prompt
+
+
+def test_main_exit_stops_after_first_run(capsys):
+    _, run_agent_mock = _run_main(
+        ["--model", "m", "--prompt", "p", "--exit"], models=[SimpleNamespace(id="m")]
+    )
+    run_agent_mock.assert_called_once()
+    assert "You are an autonomous coding agent" in str(run_agent_mock.call_args)
+
+
+def test_main_interactive_follow_up_continues_conversation(capsys):
+    _, run_agent_mock = _run_main(
+        ["--model", "m", "--prompt", "p"],
+        models=[SimpleNamespace(id="m")],
+        inputs=["", "fix the bug", "/exit"],
+    )
+    assert run_agent_mock.call_count == 2
+    first_messages = run_agent_mock.call_args_list[0].args[2]
+    second_messages = run_agent_mock.call_args_list[1].args[2]
+    # Same conversation: the follow-up is appended, not restarted.
+    assert second_messages is first_messages
+    assert second_messages[-1] == {"role": "user", "content": "fix the bug"}
+    # The default prompt was only sent once.
+    assert sum(1 for m in second_messages if m["role"] == "system") == 1
+
+
+def test_main_interactive_unknown_command(capsys):
+    _, run_agent_mock = _run_main(
+        ["--model", "m", "--prompt", "p"],
+        models=[SimpleNamespace(id="m")],
+        inputs=["/bogus", "/exit"],
+    )
+    # Unknown commands do not trigger another agent run.
+    run_agent_mock.assert_called_once()
+    assert "Unknown command" in capsys.readouterr().out
+
+
+def test_main_interactive_eof_exits(capsys):
+    _, run_agent_mock = _run_main(
+        ["--model", "m", "--prompt", "p"],
+        models=[SimpleNamespace(id="m")],
+        inputs=[EOFError()],
+    )
+    run_agent_mock.assert_called_once()
+    assert "You are an autonomous coding agent" in str(run_agent_mock.call_args)
+
+
+def test_main_interactive_keyboard_interrupt_exits(capsys):
+    _, run_agent_mock = _run_main(
+        ["--model", "m", "--prompt", "p"],
+        models=[SimpleNamespace(id="m")],
+        inputs=[KeyboardInterrupt()],
+    )
+    run_agent_mock.assert_called_once()
+    assert "You are an autonomous coding agent" in str(run_agent_mock.call_args)

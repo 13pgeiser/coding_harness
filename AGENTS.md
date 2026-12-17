@@ -20,6 +20,14 @@ Runtime dependencies live in `requirements.txt`, development dependencies
 (`pytest`, `pytest-cov`, `ruff`, `ty`, `pyinstaller`) in
 `requirements-dev.txt`.
 
+## Prompt
+
+The default prompt (system + user message) is assembled in `main.py`: it
+introduces the model and the tools, tells the agent to read AGENTS.md, adds
+"Implement TASK.md" only if TASK.md exists, and appends the user prompt from
+`--prompt` / interactive input. It is only sent for the first agent run;
+follow-up prompts continue the conversation.
+
 ## Terminal UI
 
 The terminal UI is built with `rich` (see `coding_harness/ui.py`):
@@ -60,6 +68,15 @@ Command line parameters (via `make run` / `python -m coding_harness`):
 
 - `--base-url`: Base URL of the OpenAI-compatible proxy. Default: `http://localhost:9931/v1`
 - `--model`: Model name to use. Default: `None`; if not given, the first model provided by the proxy is used.
+- `--prompt`: Initial prompt for the agent. Default: `None`; if not given and
+  stdin is a terminal, the agent asks for it (multi-line; an empty line
+  finishes the input). With piped stdin, the piped text is used; if stdin is
+  empty as well, `Implement TASK.md` is assumed when TASK.md exists.
+- `--exit`: Exit when the model has finished the task. Default: `False`;
+  without the switch the agent stays in an interactive loop and asks for a
+  follow-up prompt. Follow-up inputs continue the same conversation (the
+  default prompt is only sent once). Commands start with `/`; `/exit` leaves
+  the loop. Ctrl-D / Ctrl-C also exit.
 
 Example:
 
