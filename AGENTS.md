@@ -10,11 +10,15 @@ Minimal coding harness.
     (`ruff check`, `ruff format --check` and `ty check`) and runs the unit
     tests with a coverage report (`pytest` + `pytest-cov`, 100% coverage
     required; configured in `pytest.ini`)
-  - `make mrproper`: removes the venv
+  - `make release`: builds a single-file executable (`dist/coding_harness`)
+    with PyInstaller
+  - `make install`: depends on `release` and copies the executable to `~/bin`
+  - `make mrproper`: removes the venv and the build artifacts
 - Extra CLI arguments can be passed via `ARGS`, e.g. `make run ARGS="--model my-model"`.
 
 Runtime dependencies live in `requirements.txt`, development dependencies
-(`pytest`, `pytest-cov`, `ruff`, `ty`) in `requirements-dev.txt`.
+(`pytest`, `pytest-cov`, `ruff`, `ty`, `pyinstaller`) in
+`requirements-dev.txt`.
 
 ## Terminal UI
 
