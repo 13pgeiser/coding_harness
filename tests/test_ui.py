@@ -190,3 +190,11 @@ def test_tool_output_dataclass():
     output = ui.ToolOutput(content="hi")
     assert output.content == "hi"
     assert output.display is None
+
+
+def test_docker_banner_is_red():
+    panel = ui.docker_banner()
+    assert isinstance(panel, Panel)
+    assert panel.border_style == "red"
+    assert "Docker" in panel.renderable.plain
+    assert str(panel.renderable.style) == "bold red"

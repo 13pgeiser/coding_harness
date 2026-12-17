@@ -474,6 +474,18 @@ def run_agent(client, model, task: str, max_context: int | None = None):
             _run_tool_call(tool_call, messages)
 
 
+def is_docker() -> bool:
+    """Detect whether we are running inside a Docker (or OCI) container."""
+    if os.path.exists("/.dockerenv"):
+        return True
+    try:
+        with open("/proc/self/cgroup", "r", encoding="utf-8") as f:
+            data = f.read()
+    except OSError:
+        return False
+    return any(marker in data for marker in ("docker", "containerd", "kubepods"))
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="coding_harness", description="Minimal coding agent harness."
@@ -525,6 +537,8 @@ def main() -> None:
     prompt += f"You can use the following tools: {', '.join(tool_names)}\n"
     prompt += "Read AGENTS.md if it exists.\n"
     prompt += "Implement TASK.md if it exists.\n"
+    if not is_docker():
+        ui.CONSOLE.print(ui.docker_banner())
     ui.CONSOLE.print(prompt)
     run_agent(client, model, prompt, max_context)
 

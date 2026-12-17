@@ -387,3 +387,89 @@ def test_main_module_executed_as_main(capsys):
     ):
         runpy.run_module("coding_harness.main", run_name="__main__")
     assert "--base-url" in capsys.readouterr().out
+
+
+# --- docker detection -------------------------------------------------------
+
+
+def test_is_docker_detects_dockerenv(monkeypatch):
+    from coding_harness.main import is_docker
+
+    monkeypatch.setattr("os.path.exists", lambda p: str(p) == "/.dockerenv")
+    assert is_docker() is True
+
+
+def test_is_docker_detects_docker_cgroup(monkeypatch):
+    import io
+
+    from coding_harness.main import is_docker
+
+    monkeypatch.setattr("os.path.exists", lambda p: False)
+    monkeypatch.setattr(
+        "builtins.open", lambda *a, **kw: io.StringIO("0::/docker/abc123\n")
+    )
+    assert is_docker() is True
+
+
+def test_is_docker_detects_containerd_cgroup(monkeypatch):
+    import io
+
+    from coding_harness.main import is_docker
+
+    monkeypatch.setattr("os.path.exists", lambda p: False)
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda *a, **kw: io.StringIO("12:pids:/kubepods/besteffort/podxyz\n"),
+    )
+    assert is_docker() is True
+
+
+def test_is_docker_false_outside_container(monkeypatch):
+    import io
+
+    from coding_harness.main import is_docker
+
+    monkeypatch.setattr("os.path.exists", lambda p: False)
+    monkeypatch.setattr(
+        "builtins.open", lambda *a, **kw: io.StringIO("0::/init.scope\n")
+    )
+    assert is_docker() is False
+
+
+def test_is_docker_tolerates_missing_cgroup(monkeypatch):
+    from coding_harness.main import is_docker
+
+    def boom(*a, **kw):
+        raise OSError("no cgroup")
+
+    monkeypatch.setattr("os.path.exists", lambda p: False)
+    monkeypatch.setattr("builtins.open", boom)
+    assert is_docker() is False
+
+
+def test_main_warns_outside_docker(capsys):
+    models = [SimpleNamespace(id="m", max_model_len=10)]
+    with (
+        mock.patch.object(sys, "argv", ["coding_harness"]),
+        mock.patch("coding_harness.main.OpenAI") as openai,
+        mock.patch("coding_harness.main.run_agent"),
+        mock.patch("coding_harness.main.is_docker", return_value=False),
+    ):
+        client = openai.return_value
+        client.models.list.return_value = mock.MagicMock(data=models)
+        main()
+    assert "WARNING: not running inside a Docker container" in capsys.readouterr().out
+
+
+def test_main_no_banner_inside_docker(capsys):
+    models = [SimpleNamespace(id="m", max_model_len=10)]
+    with (
+        mock.patch.object(sys, "argv", ["coding_harness"]),
+        mock.patch("coding_harness.main.OpenAI") as openai,
+        mock.patch("coding_harness.main.run_agent"),
+        mock.patch("coding_harness.main.is_docker", return_value=True),
+    ):
+        client = openai.return_value
+        client.models.list.return_value = mock.MagicMock(data=models)
+        main()
+    assert "not running inside a Docker container" not in capsys.readouterr().out

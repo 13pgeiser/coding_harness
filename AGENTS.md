@@ -31,6 +31,10 @@ The terminal UI is built with `rich` (see `coding_harness/ui.py`):
   `stderr` in red; `edit_file`/`multi_edit` show a diff (removed lines on
   red, added lines on green).
 - A spinner counts the elapsed time while waiting for the model or a tool.
+- On startup, if the agent detects it is **not** running inside a Docker
+  container (`/.dockerenv` or a `docker`/`containerd`/`kubepods` marker in
+  `/proc/self/cgroup`), a red warning banner is shown, since tool commands
+  then execute directly on the host machine.
 - The step header shows the context usage (`prompt_tokens` from the proxy)
   over the model's maximum context (`max_model_len` from the proxy).
 - Tool output display is capped at `MAX_TOOL_LINES` (50) lines; hidden lines

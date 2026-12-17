@@ -107,6 +107,20 @@ def message_panel(content: str, title: str = "model") -> Panel:
     )
 
 
+def docker_banner() -> Panel:
+    """Red banner shown when the agent is not running inside a container."""
+    return Panel(
+        Text(
+            "WARNING: not running inside a Docker container!\n"
+            "Tool commands execute directly on this machine.",
+            style="bold red",
+        ),
+        title="warning",
+        border_style="red",
+        title_align="left",
+    )
+
+
 def tool_panel(content: str, title: str) -> Panel:
     """White box around a plain tool result (capped to MAX_TOOL_LINES)."""
     return Panel(
