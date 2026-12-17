@@ -1,14 +1,26 @@
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 from typing import Any
 
+import tiktoken
 from openai import OpenAI
 
 from coding_harness import ui
 from coding_harness.ui import ToolOutput
+
+# Timeout for a single run_shell command (seconds).
+SHELL_TIMEOUT = 240
+# Maximum number of tokens of tool output fed back to the model.
+MAX_TOOL_TOKEN = 16384
+# Retry settings for transient model request failures.
+MAX_RETRY = 2
+RETRY_DELAY = 5.0
 
 # 1. Define the tools the agent can use
 tools: list[dict[str, Any]] = [
@@ -182,25 +194,70 @@ def _to_int(value, name: str) -> int:
 
 
 def _tool_run_shell(args: dict) -> ToolOutput:
+    """Run a shell command in its own process group.
+
+    On timeout the whole process group is SIGKILLed, so no dangling child
+    processes are left behind. Partial output written before the timeout is
+    still reported; non-zero exit codes are included in the result.
+    """
     _require(args, "command")
-    res = subprocess.run(
+    proc = subprocess.Popen(
         args["command"],
-        check=False,
         shell=True,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=240,
+        start_new_session=True,  # own process group: nothing dangles behind
     )
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=SHELL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_process_group(proc)
+        stdout, stderr = proc.communicate()
+        stderr = (stderr or "") + f"Command timed out after {SHELL_TIMEOUT}s."
+    content = f"STDOUT:\n{stdout or ''}\nSTDERR:\n{stderr or ''}"
+    if proc.returncode != 0:
+        content += f"\nExit code: {proc.returncode}"
     return ToolOutput(
-        content=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
-        display=ui.shell_panel(res.stdout, res.stderr),
+        content=content,
+        display=ui.shell_panel(stdout or "", stderr or "", timed_out=timed_out),
     )
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the whole process group led by ``proc``; reap the direct child."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    proc.wait()
+
+
+def _write_atomic(path: str, content: str) -> None:
+    """Write a file atomically: a temp file is written first, then renamed.
+
+    An interrupted write can therefore never leave a half-written file behind.
+    """
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=directory, delete=False
+    ) as f:
+        tmp_path = f.name
+        try:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
+    os.replace(tmp_path, path)
 
 
 def _tool_write_file(args: dict) -> ToolOutput:
     _require(args, "path", "content")
-    with open(args["path"], "w", encoding="utf-8") as f:
-        f.write(args["content"])
+    _write_atomic(args["path"], args["content"])
     message = f"Successfully wrote to {args['path']}"
     return ToolOutput(content=message, display=ui.tool_panel(message, "write_file"))
 
@@ -270,8 +327,7 @@ def _tool_edit_file(args: dict) -> ToolOutput:
     new_content = _replace_unique(
         content, args["old_str"], args["new_str"], f"edit_file('{path}')"
     )
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(new_content)
+    _write_atomic(path, new_content)
     return ToolOutput(
         content=f"Successfully edited {path}",
         display=ui.render_diff(content, new_content, f"edit_file: {path}"),
@@ -303,8 +359,7 @@ def _tool_multi_edit(args: dict) -> ToolOutput:
             edit["new_str"],
             f"multi_edit('{path}', edit #{i + 1})",
         )
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
+    _write_atomic(path, content)
     return ToolOutput(
         content=f"Successfully applied {len(edits)} edit(s) to {path}",
         display=ui.render_diff(old_content, content, f"multi_edit: {path}"),
@@ -320,6 +375,38 @@ _TOOL_FUNCTIONS = {
 }
 
 
+_encoder: Any = None
+
+
+def _count_tokens(text: str) -> int:
+    """Count tokens with cl100k_base, falling back to a rough heuristic."""
+    global _encoder
+    if _encoder is None:
+        try:
+            _encoder = tiktoken.get_encoding("cl100k_base")
+        except Exception:  # noqa: BLE001 - offline or unavailable: use heuristic
+            return max(1, len(text) // 4)
+    return len(_encoder.encode(text))
+
+
+def _cap_content(content: str) -> str:
+    """Limit tool output fed back to the model to MAX_TOOL_TOKEN tokens.
+
+    The tail is kept (the most recent output matters most).
+    """
+    if MAX_TOOL_TOKEN <= 0:
+        return content
+    if _count_tokens(content) <= MAX_TOOL_TOKEN:
+        return content
+    encoder = _encoder
+    if encoder is None:
+        kept = max(0, len(content) - MAX_TOOL_TOKEN * 4)
+    else:
+        ids = encoder.encode(content)
+        kept = "".join(encoder.decode(ids[-MAX_TOOL_TOKEN:]))
+    return f"[... output truncated to {MAX_TOOL_TOKEN} tokens ...]\n{kept}"
+
+
 def execute_tool(name: str, args: dict) -> ToolOutput:
     try:
         func = _TOOL_FUNCTIONS.get(name)
@@ -332,17 +419,40 @@ def execute_tool(name: str, args: dict) -> ToolOutput:
             return ToolOutput(
                 content=f"Error: arguments for '{name}' must be an object"
             )
-        return func(args)
+        output = func(args)
     except Exception as e:  # noqa: BLE001 - tool failures are reported back to the model
         return ToolOutput(content=f"Error executing {name}: {e!s}")
+    output.content = _cap_content(output.content)
+    return output
 
 
 # 3. Streaming and tool execution
-def _stream_completion(client, model: str, messages: list):
+def _iter_completion_stream(client, model: str, messages: list):
+    """Open the completion stream, retrying transient failures."""
+    for attempt in range(MAX_RETRY + 1):
+        try:
+            return client.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=tools,
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+        except Exception:
+            if attempt >= MAX_RETRY:
+                raise
+            time.sleep(RETRY_DELAY)
+
+
+def _stream_completion(
+    client, model: str, messages: list, deadline: float | None = None
+):
     """Stream one completion, rendering reasoning and the reply live.
 
     Returns ``(content, tool_calls, prompt_tokens)`` where ``tool_calls`` is
-    a list of assembled assistant tool-call dicts.
+    a list of assembled assistant tool-call dicts. If ``deadline`` (a
+    ``time.monotonic()`` value) passes while streaming, the step is
+    cancelled with a ``TimeoutError``.
     """
     reasoning = ""
     content = ""
@@ -354,15 +464,11 @@ def _stream_completion(client, model: str, messages: list):
     reasoning_live = ui.LiveUpdate(ui.reasoning_panel)
     content_live: ui.LiveUpdate | None = None
 
-    stream = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        tools=tools,
-        stream=True,
-        stream_options={"include_usage": True},
-    )
+    stream = _iter_completion_stream(client, model, messages)
     try:
         for chunk in stream:
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError("step timeout exceeded")
             if chunk.usage is not None:
                 prompt_tokens = chunk.usage.prompt_tokens
             for choice in chunk.choices or []:
@@ -411,11 +517,30 @@ def _stream_completion(client, model: str, messages: list):
     return content or None, assembled, prompt_tokens
 
 
-def _run_tool_call(tool_call: dict, messages: list) -> None:
-    """Execute one assistant tool call and feed the result back into messages."""
+def _run_tool_call(
+    tool_call: dict, messages: list, deadline: float | None = None
+) -> None:
+    """Execute one assistant tool call and feed the result back into messages.
+
+    ``deadline`` is the ``time.monotonic()`` value at which the step is
+    cancelled; if it has already passed, the tool is not started at all.
+    The elapsed duration of the step is reported back to the model.
+    """
     name = tool_call["function"]["name"]
     arguments = tool_call["function"]["arguments"]
     ui.CONSOLE.print(f"{name}({arguments})", markup=False)
+    start = time.monotonic()
+    if deadline is not None and start > deadline:
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": tool_call["id"],
+                "content": (
+                    f"Error: {name} was not executed: the step timeout was exceeded."
+                ),
+            }
+        )
+        return
     try:
         func_args = json.loads(arguments)
     except json.JSONDecodeError:
@@ -424,7 +549,12 @@ def _run_tool_call(tool_call: dict, messages: list) -> None:
         )
     else:
         with ui.ElapsedSpinner(f"Waiting for {name}"):
-            output = execute_tool(name, func_args)
+            try:
+                output = execute_tool(name, func_args)
+            except Exception as e:  # noqa: BLE001 - e.g. a tool-internal timeout
+                output = ToolOutput(content=f"Error executing {name}: {e!s}")
+    duration = time.monotonic() - start
+    output.content += f"\nStep duration: {duration:.1f}s"
 
     if output.display is not None:
         ui.CONSOLE.print(output.display)
@@ -437,15 +567,24 @@ def _run_tool_call(tool_call: dict, messages: list) -> None:
 
 
 # 4. The agent loop
-def run_agent(client, model, messages: list, max_context: int | None = None) -> None:
+def run_agent(
+    client,
+    model,
+    messages: list,
+    max_context: int | None = None,
+    step_timeout: float = 1800.0,
+) -> None:
     """Run the agent until the model stops calling tools.
 
     ``messages`` is the conversation history (in place); it is extended with
     the assistant and tool messages so it can be reused for follow-ups.
+    Any step that takes longer than ``step_timeout`` seconds is cancelled.
     """
     step = 0
     context_tokens: int | None = None
     while True:
+        step_start = time.monotonic()
+        deadline = step_start + step_timeout
         step += 1
         title = f"Step {step}"
         if context_tokens is not None and max_context:
@@ -455,21 +594,58 @@ def run_agent(client, model, messages: list, max_context: int | None = None) -> 
             )
         ui.CONSOLE.print(f"[bold cyan]{title}[/bold cyan]")
 
-        content, tool_calls, prompt_tokens = _stream_completion(client, model, messages)
-        if prompt_tokens is not None:
-            context_tokens = prompt_tokens
-        messages.append(
-            {"role": "assistant", "content": content, "tool_calls": tool_calls or None}
-        )
+        cancelled = False
+        try:
+            content, tool_calls, prompt_tokens = _stream_completion(
+                client, model, messages, deadline
+            )
+        except TimeoutError:
+            cancelled = True
 
-        # If the model didn't call a tool, it's finished and replying to the user
-        if not tool_calls:
-            ui.CONSOLE.print("[bold green]Done.[/bold green]")
+        if not cancelled:
+            if prompt_tokens is not None:
+                context_tokens = prompt_tokens
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": tool_calls or None,
+                }
+            )
+
+            # If the model didn't call a tool, it's finished and replying to the user
+            if not tool_calls:
+                ui.CONSOLE.print("[bold green]Done.[/bold green]")
+                return
+
+            # Execute every tool the model requested, until the step deadline
+            for tool_call in tool_calls:
+                if time.monotonic() > deadline:
+                    cancelled = True
+                    break
+                _run_tool_call(tool_call, messages, deadline)
+            if time.monotonic() > deadline:
+                cancelled = True
+
+        if cancelled:
+            duration = time.monotonic() - step_start
+            message = (
+                f"Step {step} exceeded the step timeout of "
+                f"{step_timeout:.0f}s and was cancelled after {duration:.1f}s."
+            )
+            ui.CONSOLE.print(ui.error_panel(message, f"Step {step}"))
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Step {step} was cancelled because it exceeded the "
+                        f"step timeout of {step_timeout:.0f}s. Continue the "
+                        "task, e.g. with shorter steps."
+                    ),
+                }
+            )
+            # The step was cancelled; stop here instead of looping forever.
             return
-
-        # Execute every tool the model requested
-        for tool_call in tool_calls:
-            _run_tool_call(tool_call, messages)
 
 
 def is_docker() -> bool:
@@ -509,6 +685,13 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Exit when the model has finished the task instead of asking "
         "for a follow-up prompt.",
+    )
+    parser.add_argument(
+        "--step-timeout",
+        type=float,
+        default=1800.0,
+        help="Cancel any agent step that takes longer than this many "
+        "seconds (default: %(default)s).",
     )
     return parser.parse_args()
 
@@ -569,13 +752,22 @@ def main() -> None:
     prompt += "Your goal is to provide accurate, production-ready code and concise technical guidance.\n"
     prompt += f"Current directory: {os.getcwd()}\n"
     prompt += f"You can use the following tools: {', '.join(tool_names)}\n"
+    prompt += (
+        f"Note: run_shell commands are executed with a timeout of {SHELL_TIMEOUT}s.\n"
+    )
     prompt += "Read AGENTS.md if it exists.\n"
-    if os.path.exists("TASK.md"):
-        prompt += "Implement TASK.md\n"
 
-    extra = args.prompt if args.prompt is not None else _ask_prompt()
-    if extra:
-        prompt += extra + "\n"
+    task_md = os.path.exists("TASK.md")
+    if task_md and args.prompt is None:
+        # No explicit prompt: run TASK.md right away, without interaction.
+        prompt += "Implement TASK.md\n"
+        extra = ""
+    else:
+        if task_md:
+            prompt += "Implement TASK.md\n"
+        extra = args.prompt if args.prompt is not None else _ask_prompt()
+        if extra:
+            prompt += extra + "\n"
 
     if not is_docker():
         ui.CONSOLE.print(ui.docker_banner())
@@ -588,9 +780,10 @@ def main() -> None:
         },
         {"role": "user", "content": prompt},
     ]
-    run_agent(client, model, messages, max_context)
+    run_agent(client, model, messages, max_context, args.step_timeout)
 
-    while not args.exit:
+    # Follow-up prompts continue the same conversation (unless --exit).
+    while not args.exit and (task_md or extra):
         try:
             command = input("> ").strip()
         except (EOFError, KeyboardInterrupt):

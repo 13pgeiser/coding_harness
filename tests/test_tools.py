@@ -6,7 +6,11 @@ from unittest import mock
 import pytest
 from rich.panel import Panel
 
+import coding_harness.main as main_module
 from coding_harness.main import (
+    _cap_content,
+    _count_tokens,
+    _kill_process_group,
     _read_text_file,
     _replace_unique,
     _require,
@@ -16,6 +20,7 @@ from coding_harness.main import (
     _tool_read_file,
     _tool_run_shell,
     _tool_write_file,
+    _write_atomic,
     execute_tool,
 )
 from coding_harness.ui import ToolOutput
@@ -128,6 +133,7 @@ def test_run_shell_success():
 def test_run_shell_captures_stderr_and_exit_code():
     out = _tool_run_shell({"command": "echo oops >&2; exit 3"})
     assert "oops" in out.content
+    assert "Exit code: 3" in out.content
 
 
 def test_run_shell_missing_command():
@@ -140,22 +146,76 @@ def test_run_shell_non_string_command():
         _tool_run_shell({"command": 42})
 
 
-def test_run_shell_timeout_propagates(monkeypatch):
-    def boom(*_args, **_kwargs):
-        raise subprocess.TimeoutExpired(cmd="sleep", timeout=240)
+class FakeProc:
+    pid = 4242
+    returncode = -9
 
-    monkeypatch.setattr(subprocess, "run", boom)
-    with pytest.raises(subprocess.TimeoutExpired):
-        _tool_run_shell({"command": "sleep 1000"})
+    def communicate(self, timeout=None):
+        if timeout is not None:
+            # First call: the command does not finish in time.
+            raise subprocess.TimeoutExpired(cmd="sleep", timeout=timeout)
+        return "partial output", "boom"
+
+    def wait(self):
+        return self.returncode
+
+
+def test_run_shell_timeout_kills_process_group(monkeypatch):
+    """On timeout the whole process group is SIGKILLed and partial output is kept."""
+    killed = []
+    monkeypatch.setattr(
+        main_module.subprocess,
+        "Popen",
+        lambda *a, **kw: FakeProc(),
+    )
+    monkeypatch.setattr(
+        main_module.os, "killpg", lambda pid, sig: killed.append((pid, sig))
+    )
+    out = _tool_run_shell({"command": "sleep 1000"})
+    assert killed == [(4242, main_module.signal.SIGKILL)]
+    assert "partial output" in out.content
+    assert "timed out after" in out.content
+    assert "Exit code: -9" in out.content
+    assert "timed out" in str(out.display.renderable.renderables[0].plain)
+
+
+def test_run_shell_timeout_kill_tolerates_gone_group(monkeypatch):
+    """A process group that is already gone must not break the timeout path."""
+
+    def boom(pid, sig):
+        raise ProcessLookupError("already gone")
+
+    monkeypatch.setattr(
+        main_module.subprocess,
+        "Popen",
+        lambda *a, **kw: FakeProc(),
+    )
+    monkeypatch.setattr(main_module.os, "killpg", boom)
+    out = _tool_run_shell({"command": "sleep 1000"})
+    assert "timed out after" in out.content
+
+
+def test_kill_process_group_tolerates_errors():
+    proc = mock.MagicMock()
+    with mock.patch.object(
+        main_module.os, "killpg", side_effect=PermissionError
+    ) as kill:
+        _kill_process_group(proc)
+    kill.assert_called_once()
+    proc.wait.assert_called_once()
 
 
 def test_run_shell_uses_shell_and_timeout():
-    with mock.patch("coding_harness.main.subprocess.run") as run:
+    with mock.patch("coding_harness.main.subprocess.Popen") as popen:
+        proc = popen.return_value
+        proc.communicate.return_value = ("out", "")
+        proc.returncode = 0
         _tool_run_shell({"command": "true"})
-    kwargs = run.call_args.kwargs
+    args, kwargs = popen.call_args
+    assert args[0] == "true"
     assert kwargs["shell"] is True
-    assert kwargs["timeout"] == 240
-    assert kwargs["capture_output"] is True
+    assert kwargs["start_new_session"] is True
+    assert proc.communicate.call_args.kwargs["timeout"] == main_module.SHELL_TIMEOUT
 
 
 # --- _tool_write_file -------------------------------------------------------
@@ -186,6 +246,33 @@ def test_write_file_bad_path_raises(tmp_path):
         _tool_write_file(
             {"path": str(tmp_path / "no" / "such" / "dir" / "f.txt"), "content": "x"}
         )
+
+
+# --- _write_atomic ----------------------------------------------------------
+
+
+def test_write_atomic_replaces_content(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("old", encoding="utf-8")
+    _write_atomic(str(p), "new")
+    assert p.read_text(encoding="utf-8") == "new"
+
+
+def test_write_atomic_leaves_no_temp_file(tmp_path):
+    p = tmp_path / "f.txt"
+    _write_atomic(str(p), "data")
+    assert [x.name for x in tmp_path.iterdir()] == ["f.txt"]
+
+
+def test_write_atomic_cleans_up_on_write_error(tmp_path):
+    p = tmp_path / "f.txt"
+    with (
+        mock.patch("os.fsync", side_effect=RuntimeError("fsync failed")),
+        pytest.raises(RuntimeError, match="fsync"),
+    ):
+        _write_atomic(str(p), "data")
+    assert not p.exists()
+    assert list(tmp_path.iterdir()) == []
 
 
 # --- _tool_read_file --------------------------------------------------------
@@ -442,3 +529,52 @@ def test_execute_tool_converts_exceptions_to_error_string():
     out = execute_tool("read_file", {"path": "/no/such/file"})
     assert out.content.startswith("Error executing read_file:")
     assert "file not found" in out.content
+
+
+# --- token capping ----------------------------------------------------------
+
+
+def test_cap_content_leaves_short_content_unchanged():
+    assert _cap_content("hello world") == "hello world"
+
+
+def test_cap_content_keeps_tail_when_too_long(monkeypatch):
+    monkeypatch.setattr(main_module, "MAX_TOOL_TOKEN", 10)
+    text = "word " * 1000
+    capped = _cap_content(text)
+    assert capped.startswith("[... output truncated to 10 tokens ...]\n")
+    assert main_module._count_tokens(capped.split("\n", 1)[1]) <= 10
+
+
+def test_cap_content_zero_means_no_limit(monkeypatch):
+    monkeypatch.setattr(main_module, "MAX_TOOL_TOKEN", 0)
+    assert _cap_content("a" * 100000) == "a" * 100000
+
+
+def test_cap_content_fallback_without_encoder(monkeypatch):
+    monkeypatch.setattr(main_module, "MAX_TOOL_TOKEN", 5)
+    monkeypatch.setattr(main_module, "_encoder", None)
+    monkeypatch.setattr(
+        main_module.tiktoken, "get_encoding", mock.Mock(side_effect=ValueError("x"))
+    )
+    capped = _cap_content("a" * 100)
+    assert capped.startswith("[... output truncated to 5 tokens ...]\n")
+    assert len(capped.split("\n", 1)[1]) <= 80
+
+
+def test_count_tokens_fallback_without_encoder(monkeypatch):
+    monkeypatch.setattr(main_module, "_encoder", None)
+    monkeypatch.setattr(
+        main_module.tiktoken, "get_encoding", mock.Mock(side_effect=ValueError("x"))
+    )
+    assert _count_tokens("abcd") == 1
+
+
+def test_execute_tool_caps_output_content(tmp_path):
+    p = tmp_path / "big.txt"
+    p.write_text("x" * 100000, encoding="utf-8")
+    with mock.patch.object(main_module, "MAX_TOOL_TOKEN", 10):
+        out = execute_tool("read_file", {"path": str(p)})
+    assert out.content.startswith("[... output truncated to 10 tokens ...]\n")
+    # The display panel still shows the (line-capped) full output.
+    assert "x" in str(out.display.renderable.plain)

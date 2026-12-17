@@ -138,9 +138,13 @@ def error_panel(content: str, title: str) -> Panel:
     )
 
 
-def shell_panel(stdout: str, stderr: str, title: str = "run_shell") -> Panel:
+def shell_panel(
+    stdout: str, stderr: str, title: str = "run_shell", timed_out: bool = False
+) -> Panel:
     """White box around shell output: stdout in green, stderr in red."""
     parts: list[RenderableType] = []
+    if timed_out:
+        parts.append(Text("timed out", style="bold red"))
     if stdout:
         parts.append(Text("stdout", style="bold green"))
         parts.append(format_capped(stdout, "green"))

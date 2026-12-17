@@ -23,10 +23,20 @@ Runtime dependencies live in `requirements.txt`, development dependencies
 ## Prompt
 
 The default prompt (system + user message) is assembled in `main.py`: it
-introduces the model and the tools, tells the agent to read AGENTS.md, adds
-"Implement TASK.md" only if TASK.md exists, and appends the user prompt from
-`--prompt` / interactive input. It is only sent for the first agent run;
-follow-up prompts continue the conversation.
+introduces the model and the tools (including the `run_shell` timeout),
+tells the agent to read AGENTS.md, adds "Implement TASK.md" when TASK.md
+exists, and appends the user prompt from `--prompt` / interactive input.
+It is only sent for the first agent run; follow-up prompts continue the
+conversation.
+
+## Prompt selection
+
+- `--prompt` given: it takes precedence; the run honors `--exit`. (If
+  TASK.md also exists, "Implement TASK.md" is still appended.)
+- No `--prompt` and TASK.md exists: the agent runs immediately with
+  "Implement TASK.md" — no interaction until the task is done. Without
+  `--exit` it then asks for follow-up input.
+- Neither: the agent asks for a prompt (terminal, piped stdin, or empty).
 
 ## Terminal UI
 
@@ -36,8 +46,9 @@ The terminal UI is built with `rich` (see `coding_harness/ui.py`):
   box with orange text (keeping only the latest lines that fit the terminal),
   the reply is shown in a violet box.
 - Tool executions are shown in white boxes: shell `stdout` in green,
-  `stderr` in red; `edit_file`/`multi_edit` show a diff (removed lines on
-  red, added lines on green).
+  `stderr` in red (a timed-out command is marked and its partial output
+  kept); `edit_file`/`multi_edit` show a diff (removed lines on red, added
+  lines on green).
 - A spinner counts the elapsed time while waiting for the model or a tool.
 - On startup, if the agent detects it is **not** running inside a Docker
   container (`/.dockerenv` or a `docker`/`containerd`/`kubepods` marker in
@@ -47,6 +58,24 @@ The terminal UI is built with `rich` (see `coding_harness/ui.py`):
   over the model's maximum context (`max_model_len` from the proxy).
 - Tool output display is capped at `MAX_TOOL_LINES` (50) lines; hidden lines
   are reported. Set `MAX_TOOL_LINES = 0` to display everything.
+
+## Robustness
+
+- Every agent step is cancelled when it exceeds `--step-timeout`
+  (default 1800s); the cancellation is reported to the model and the agent
+  stops that run.
+- `run_shell` starts the command in its own process group and SIGKILLs the
+  whole group on timeout (`SHELL_TIMEOUT`, default 240s), so no dangling
+  processes are left; partial output and non-zero exit codes are reported.
+- `write_file`/`edit_file`/`multi_edit` write atomically (temp file +
+  rename), so an interrupted write never leaves a half-written file.
+- Invalid tool-call arguments (bad JSON) are fed back to the model as a
+  tool error.
+- Transient model request failures are retried (`MAX_RETRY` = 2, after
+  `RETRY_DELAY` = 5s).
+- Tool output fed back to the model is capped at `MAX_TOOL_TOKEN` (16384)
+  tokens (counted with `tiktoken`, cl100k_base; the tail is kept).
+- The duration of each tool step is reported to the model.
 
 ## Tests
 
@@ -70,13 +99,16 @@ Command line parameters (via `make run` / `python -m coding_harness`):
 - `--model`: Model name to use. Default: `None`; if not given, the first model provided by the proxy is used.
 - `--prompt`: Initial prompt for the agent. Default: `None`; if not given and
   stdin is a terminal, the agent asks for it (multi-line; an empty line
-  finishes the input). With piped stdin, the piped text is used; if stdin is
-  empty as well, `Implement TASK.md` is assumed when TASK.md exists.
+  finishes the input). With piped stdin, the piped text is used. If neither
+  `--prompt` nor TASK.md is given, the agent asks; if TASK.md exists (and no
+  `--prompt` was given), the agent runs it immediately without interaction.
 - `--exit`: Exit when the model has finished the task. Default: `False`;
   without the switch the agent stays in an interactive loop and asks for a
   follow-up prompt. Follow-up inputs continue the same conversation (the
   default prompt is only sent once). Commands start with `/`; `/exit` leaves
   the loop. Ctrl-D / Ctrl-C also exit.
+- `--step-timeout`: Cancel any agent step that takes longer than this many
+  seconds. Default: `1800`.
 
 Example:
 

@@ -136,6 +136,13 @@ def test_shell_panel_no_output():
     assert "(no output)" in str(panel.renderable.renderables[0].plain)
 
 
+def test_shell_panel_marks_timeout():
+    panel = ui.shell_panel("partial", "", timed_out=True)
+    plain = "\n".join(str(part.plain) for part in panel.renderable.renderables)
+    assert "timed out" in plain
+    assert "partial" in plain
+
+
 # --- ElapsedSpinner ---------------------------------------------------------
 
 
