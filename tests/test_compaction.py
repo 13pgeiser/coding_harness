@@ -5,7 +5,12 @@ import os
 from types import SimpleNamespace
 from unittest import mock
 
+from conftest import fake_client
+from conftest import make_msg as msg
+from conftest import make_tool_call as tool_call
+
 from coding_harness import compaction
+from coding_harness import retry as retry_module
 from coding_harness.compaction import (
     COMPACTION_SYSTEM_PROMPT,
     Compactor,
@@ -27,38 +32,9 @@ from coding_harness.compaction import (
 # --- helpers ------------------------------------------------------------------
 
 
-def msg(role, content=None, tool_calls=None, tool_call_id=None):
-    m = {"role": role, "content": content}
-    if tool_calls is not None:
-        m["tool_calls"] = tool_calls
-    if tool_call_id is not None:
-        m["tool_call_id"] = tool_call_id
-    return m
-
-
-def tool_call(cid="c1", name="read_file", arguments="{}"):
-    return {
-        "id": cid,
-        "type": "function",
-        "function": {"name": name, "arguments": arguments},
-    }
-
-
 def heavy(text="x", n=40000):
     """A tool output far above HEAVY_TOOL_TOKENS (1024)."""
     return text * n
-
-
-def fake_completion(content="checkpoint"):
-    return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
-    )
-
-
-def fake_client(content="checkpoint"):
-    client = mock.MagicMock()
-    client.chat.completions.create.return_value = fake_completion(content)
-    return client
 
 
 # --- token measurement ---------------------------------------------------------
@@ -210,8 +186,7 @@ def test_truncate_text_zero_max_is_noop():
 
 def test_truncate_text_char_fallback(monkeypatch):
     monkeypatch.setattr(
-        compaction,
-        "get_encoder",
+        "coding_harness.tokens.get_encoder",
         lambda: None,
     )
     monkeypatch.setattr(compaction, "count_tokens", lambda text: max(1, len(text) // 4))
@@ -329,16 +304,16 @@ def test_update_checkpoint_empty_content_becomes_empty_string():
 
 def test_update_checkpoint_returns_none_on_permanent_failure(monkeypatch):
     """A proxy that fails after the retries yields None, not an exception (H3)."""
-    monkeypatch.setattr(compaction, "RETRY_DELAY", 0)
+    monkeypatch.setattr("coding_harness.retry.RETRY_DELAY", 0)
     client = mock.MagicMock()
     client.chat.completions.create.side_effect = RuntimeError("proxy exploded")
     assert update_checkpoint(client, "m", None, []) is None
-    assert client.chat.completions.create.call_count == compaction.MAX_RETRY + 1
+    assert client.chat.completions.create.call_count == retry_module.MAX_RETRY + 1
 
 
 def test_update_checkpoint_retries_transient_failure(monkeypatch):
     """The first attempt fails, the retry succeeds."""
-    monkeypatch.setattr(compaction, "RETRY_DELAY", 0)
+    monkeypatch.setattr("coding_harness.retry.RETRY_DELAY", 0)
     client = mock.MagicMock()
     good = fake_client("### CHECKPOINT\nnew state")
     client.chat.completions.create.side_effect = [
@@ -805,7 +780,7 @@ def test_safe_boundary_walks_past_nested_tool_group():
 
 
 def test_truncate_text_char_fallback_short_text_unchanged(monkeypatch):
-    monkeypatch.setattr(compaction, "get_encoder", lambda: None)
+    monkeypatch.setattr("coding_harness.tokens.get_encoder", lambda: None)
     # count_tokens claims the text is over the limit, but it fits the
     # head+tail char budget: it is left alone.
     monkeypatch.setattr(compaction, "count_tokens", lambda text: 10**6)

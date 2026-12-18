@@ -10,69 +10,27 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from conftest import (
+    make_chunk,
+    make_client,
+    make_fragment,
+    make_usage,
+    tool_contents,
+)
 
 from coding_harness import ui
-from coding_harness.main import main, parse_args, run_agent, tools
+from coding_harness.main import main, parse_args, run_agent
+from coding_harness.tools import tools
 from coding_harness.ui import ToolOutput
 
-# --- fake streaming chunks --------------------------------------------------
-
-
-def make_delta(content=None, reasoning=None, reasoning_only=False, tool_calls=None):
-    delta = SimpleNamespace(content=content, tool_calls=tool_calls)
-    if reasoning is not None:
-        if reasoning_only:
-            delta.reasoning = reasoning
-        else:
-            delta.reasoning_content = reasoning
-    return delta
-
-
-def make_chunk(
-    *,
-    content=None,
-    reasoning=None,
-    reasoning_only=False,
-    tool_calls=None,
-    usage=None,
-    with_choice=True,
-):
-    """Build a fake chat.completion.chunk."""
-    delta = make_delta(content, reasoning, reasoning_only, tool_calls)
-    choice = SimpleNamespace(delta=delta, finish_reason=None)
-    return SimpleNamespace(
-        usage=usage,
-        choices=[choice] if with_choice else [],
-    )
-
-
-def make_usage(prompt_tokens):
-    return SimpleNamespace(prompt_tokens=prompt_tokens)
-
-
-def make_fragment(index, id=None, name=None, arguments=None):
-    return SimpleNamespace(
-        index=index, id=id, function=SimpleNamespace(name=name, arguments=arguments)
-    )
-
-
-def make_client(*streams):
-    """Client whose chat.completions.create returns the given chunk streams."""
-    client = mock.MagicMock()
-    client.chat.completions.create.side_effect = list(streams)
-    return client
-
-
-def tool_contents(messages):
-    """All tool result messages of a conversation history, in order."""
-    return [m for m in messages if isinstance(m, dict) and m.get("role") == "tool"]
+# --- fake streaming chunks (shared via tests/conftest.py) ------------------
 
 
 # --- tool definitions -------------------------------------------------------
 
 
 def test_all_tools_have_implementations():
-    from coding_harness.main import _TOOL_FUNCTIONS
+    from coding_harness.tools import _TOOL_FUNCTIONS
 
     for tool in tools:
         name = tool["function"]["name"]
@@ -409,7 +367,7 @@ def test_run_agent_cancels_step_when_stream_exceeds_timeout(capsys):
     with (
         mock.patch.object(ui.CONSOLE, "print"),
         mock.patch.object(ui, "ElapsedSpinner"),
-        mock.patch("coding_harness.main.time.monotonic", side_effect=_late_clock(10.0)),
+        mock.patch("time.monotonic", side_effect=_late_clock(10.0)),
     ):
         run_agent(client, "m", messages, step_timeout=5.0)
 
@@ -438,9 +396,7 @@ def test_run_agent_cancels_step_exceeding_step_timeout(capsys):
     with (
         mock.patch.object(ui.CONSOLE, "print"),
         mock.patch.object(ui, "ElapsedSpinner"),
-        mock.patch(
-            "coding_harness.main.time.monotonic", side_effect=_late_clock(100.0)
-        ),
+        mock.patch("time.monotonic", side_effect=_late_clock(100.0)),
     ):
         run_agent(client, "m", messages, step_timeout=5.0)
 
@@ -456,7 +412,7 @@ def test_run_tool_call_skipped_when_deadline_passed(capsys):
     from coding_harness.main import _run_tool_call
 
     messages: list = []
-    with mock.patch("coding_harness.main.time.monotonic", side_effect=lambda: 100.0):
+    with mock.patch("time.monotonic", side_effect=lambda: 100.0):
         _run_tool_call(
             {"id": "x", "function": {"name": "read_file", "arguments": "{}"}},
             messages,
@@ -483,7 +439,7 @@ def test_run_tool_call_reports_tool_exception(capsys):
     with (
         mock.patch.object(ui.CONSOLE, "print"),
         mock.patch(
-            "coding_harness.main.execute_tool", side_effect=RuntimeError("boom")
+            "coding_harness.tools.execute_tool", side_effect=RuntimeError("boom")
         ),
     ):
         _run_tool_call(tool_call, messages)
@@ -506,20 +462,20 @@ def test_run_agent_cancels_midway_between_tool_calls(capsys):
     )
     messages = [{"role": "user", "content": "task"}]
 
-    # monotonic: 0 for the step start and the stream check and the first
-    # tool call's checks, then 100 so the second tool call is skipped and
-    # the loop-end check cancels the step.
+    # monotonic: 0 for the step start, the stream check and the first
+    # tool call's start/duration checks, then 100 so the second tool call's
+    # start check skips it and the loop-end check cancels the step.
     state = {"n": 0}
 
     def clock():
         state["n"] += 1
-        return 0.0 if state["n"] <= 5 else 100.0
+        return 0.0 if state["n"] <= 6 else 100.0
 
     with (
         mock.patch.object(ui.CONSOLE, "print"),
         mock.patch.object(ui, "ElapsedSpinner"),
-        mock.patch("coding_harness.main.time.monotonic", side_effect=clock),
-        mock.patch("coding_harness.main.execute_tool") as exec_mock,
+        mock.patch("time.monotonic", side_effect=clock),
+        mock.patch("coding_harness.tools.execute_tool") as exec_mock,
     ):
         exec_mock.return_value = ToolOutput(content="ok")
         run_agent(client, "m", messages, step_timeout=5.0)
@@ -533,7 +489,7 @@ def test_run_agent_cancels_midway_between_tool_calls(capsys):
 
 def test_run_agent_retries_transient_failures(capsys):
     """Transient request failures are retried (after sleeping) up to max_retry."""
-    import coding_harness.main as mm
+    import coding_harness.retry as retry_module
 
     client = mock.MagicMock()
     client.chat.completions.create.side_effect = [
@@ -542,27 +498,27 @@ def test_run_agent_retries_transient_failures(capsys):
         [make_chunk(content="finally")],
     ]
     with (
-        mock.patch.object(mm, "RETRY_DELAY", 0.0),
-        mock.patch.object(mm.time, "sleep") as sleep_mock,
+        mock.patch.object(retry_module, "RETRY_DELAY", 0.0),
+        mock.patch.object(retry_module.time, "sleep") as sleep_mock,
     ):
         run_agent(client, "m", [{"role": "user", "content": "task"}])
-    assert sleep_mock.call_count == mm.MAX_RETRY
+    assert sleep_mock.call_count == retry_module.MAX_RETRY
     assert "finally" in capsys.readouterr().out
 
 
 def test_run_agent_gives_up_after_max_retries():
-    import coding_harness.main as mm
+    import coding_harness.retry as retry_module
 
     client = mock.MagicMock()
     client.chat.completions.create.side_effect = ConnectionError("down")
     with (
-        mock.patch.object(mm, "RETRY_DELAY", 0.0),
-        mock.patch.object(mm.time, "sleep"),
+        mock.patch.object(retry_module, "RETRY_DELAY", 0.0),
+        mock.patch.object(retry_module.time, "sleep"),
         pytest.raises(SystemExit) as exc,
     ):
         run_agent(client, "m", [{"role": "user", "content": "task"}])
     assert exc.value.code == 1
-    assert client.chat.completions.create.call_count == mm.MAX_RETRY + 1
+    assert client.chat.completions.create.call_count == retry_module.MAX_RETRY + 1
 
 
 # --- parse_args -------------------------------------------------------------
@@ -941,7 +897,7 @@ def test_main_prompt_mentions_task_md_only_if_present(monkeypatch, tmp_path):
 
 
 def test_main_run_shell_timeout_in_default_prompt():
-    from coding_harness.main import SHELL_TIMEOUT
+    from coding_harness.tools import SHELL_TIMEOUT
 
     _, run_agent_mock = _run_main(["--model", "m", "--prompt", "p"], models=[])
     prompt = run_agent_mock.call_args.args[2][1]["content"]
@@ -1125,7 +1081,7 @@ def test_run_agent_error_signature_intervention():
     client = make_client(*[[c] for c in calls], [make_chunk(content="done")])
     messages = [{"role": "user", "content": "task"}]
     with mock.patch(
-        "coding_harness.main.execute_tool",
+        "coding_harness.tools.execute_tool",
         side_effect=lambda name, args: ToolOutput(content=err),
     ):
         run_agent(client, "m", messages, loop_guard=make_guard_for_tests())
@@ -1162,7 +1118,7 @@ def test_run_agent_locks_edit_tools_after_repeated_loops(tmp_path):
     guard = make_guard_for_tests()
     # The edit always fails with the same error -> repeats + error loop.
     with mock.patch(
-        "coding_harness.main.execute_tool",
+        "coding_harness.tools.execute_tool",
         side_effect=lambda name, a: (
             ToolOutput(content="Error executing edit_file: 'old_str' was not found")
             if name == "edit_file"
@@ -1867,7 +1823,7 @@ def test_run_agent_permanent_request_failure_exits_cleanly(tmp_path, capsys):
     client = make_client(*[[RuntimeError("502 proxy exploded")] * 3])
     messages = [{"role": "user", "content": "task"}]
     with (
-        mock.patch("coding_harness.main.time.sleep", lambda s: None),
+        mock.patch("coding_harness.retry.time.sleep", lambda s: None),
         pytest.raises(SystemExit) as exc,
     ):
         run_agent(client, "m", messages)
@@ -1893,3 +1849,41 @@ def test_resume_session_truncation_failure_is_tolerated(monkeypatch, tmp_path):
     with mock.patch.object(log, "_render", side_effect=OSError("read-only")):
         messages = main_module.resume_session(str(session), True, log)
     assert [m["role"] for m in messages] == ["user"]
+
+
+def test_run_agent_cancels_at_loop_check_between_tool_calls(capsys):
+    """The tool loop's own deadline check cancels the step between calls."""
+    client = make_client(
+        [
+            make_chunk(
+                tool_calls=[
+                    make_fragment(0, "a", "read_file", "{}"),
+                    make_fragment(1, "b", "read_file", "{}"),
+                ]
+            ),
+        ],
+    )
+    messages = [{"role": "user", "content": "task"}]
+
+    # Clock: 0.0 for the step start, the stream check and the first tool
+    # call (start + duration); 100 for the second call's loop check, so the
+    # break inside the loop (not _run_tool_call's own check) cancels the step.
+    state = {"n": 0}
+
+    def clock():
+        state["n"] += 1
+        return 0.0 if state["n"] <= 5 else 100.0
+
+    with (
+        mock.patch.object(ui.CONSOLE, "print"),
+        mock.patch.object(ui, "ElapsedSpinner"),
+        mock.patch("time.monotonic", side_effect=clock),
+        mock.patch("coding_harness.tools.execute_tool") as exec_mock,
+    ):
+        exec_mock.return_value = ToolOutput(content="ok")
+        run_agent(client, "m", messages, step_timeout=5.0)
+
+    assert client.chat.completions.create.call_count == 1
+    assert exec_mock.call_count == 1
+    assert messages[-1]["role"] == "user"
+    assert "cancelled" in messages[-1]["content"]

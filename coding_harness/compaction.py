@@ -35,10 +35,12 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Iterator
 from typing import Any
 
 from coding_harness.atomic import write_atomic
-from coding_harness.tokens import count_tokens, decode_tokens, get_encoder
+from coding_harness.retry import retry_request as _retry_request
+from coding_harness.tokens import count_tokens, truncate_text
 
 # Compact once the history reaches this share of the context window.
 COMPACT_RATIO = 0.8
@@ -54,11 +56,8 @@ PRUNE_TAIL_TOKENS = 256
 # Token threshold per message above which it is truncated for the
 # summarization transcript (the middle slice can itself be huge).
 TRANSCRIPT_MESSAGE_TOKENS = 4096
-# Retry settings for a transient failure of the summarization request
-# (mirrors coding_harness.main, which cannot be imported here).
-MAX_RETRY = 2
-RETRY_DELAY = 5.0
-# Placeholder used by guard.prune_context.
+# Placeholder used by guard.prune_context (single source of truth: guard
+# imports it, so guard-pruned outputs are still recognized below).
 PRUNED_PLACEHOLDER = "[... earlier tool output pruned ...]"
 # Marker of pruned (head + tail) tool outputs.
 PRUNED_MARKER = "[... "
@@ -191,30 +190,6 @@ def safe_boundary(messages: list, boundary: int) -> int:
 # --- pruning heavy tool outputs ----------------------------------------------------
 
 
-def truncate_text(text: str, max_tokens: int, head: int, tail: int) -> str:
-    """Keep the head and the tail of ``text``, marking the dropped middle."""
-    if max_tokens <= 0 or count_tokens(text) <= max_tokens:
-        return text
-    if get_encoder() is None:
-        head_chars = head * 4
-        tail_chars = tail * 4
-        if len(text) <= head_chars + tail_chars:
-            return text
-        dropped = len(text) - head_chars - tail_chars
-        return (
-            text[:head_chars]
-            + f"\n[... {dropped} characters pruned ...]\n"
-            + text[-tail_chars:]
-        )
-    ids = get_encoder().encode(text)
-    if len(ids) <= max_tokens:
-        return text
-    head_text = decode_tokens(ids[:head])
-    tail_text = decode_tokens(ids[len(ids) - tail :])
-    dropped = len(ids) - head - tail
-    return f"{head_text}\n[... {dropped} tokens pruned ...]\n{tail_text}"
-
-
 def prune_tool_outputs(messages: list, upto: int) -> int:
     """Truncate heavy tool outputs in ``messages[:upto]`` in place.
 
@@ -289,9 +264,9 @@ def update_checkpoint(
         "### NEW CONVERSATION TURNS TO MERGE:\n"
         f"{transcript}"
     )
-    for attempt in range(MAX_RETRY + 1):
-        try:
-            response = client.chat.completions.create(
+    try:
+        response = _retry_request(
+            lambda: client.chat.completions.create(
                 model=model,
                 temperature=0.0,  # deterministic: prevent creative drift
                 messages=[
@@ -299,17 +274,32 @@ def update_checkpoint(
                     {"role": "user", "content": user_payload},
                 ],
             )
-        except Exception:  # noqa: BLE001 - any request failure is retried
-            if attempt >= MAX_RETRY:
-                return None
-            time.sleep(RETRY_DELAY)
-            continue
-        message = response.choices[0].message
-        content = getattr(message, "content", None)
-        return content if isinstance(content, str) else ""
+        )
+    except Exception:  # noqa: BLE001 - any request failure is retried
+        return None
+    message = response.choices[0].message
+    content = getattr(message, "content", None)
+    return content if isinstance(content, str) else ""
 
 
 # --- session log ----------------------------------------------------------------------
+
+
+def iter_events(path: str) -> Iterator[dict]:
+    """Yield the parsed JSON events of a session file.
+
+    Empty and damaged lines (e.g. a crash in the middle of a write) are
+    skipped, so reading a session file never fails on partial content.
+    """
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                continue
 
 
 def replay_messages(path: str) -> list[dict]:
@@ -322,20 +312,12 @@ def replay_messages(path: str) -> list[dict]:
     in the middle of a write) are skipped, so a resume never fails.
     """
     messages: list[dict] = []
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if event.get("type") != "message":
-                continue
-            message = event.get("message")
-            if isinstance(message, dict):
-                messages.append(message)
+    for event in iter_events(path):
+        if event.get("type") != "message":
+            continue
+        message = event.get("message")
+        if isinstance(message, dict):
+            messages.append(message)
     return messages
 
 
@@ -367,15 +349,7 @@ class SessionLog:
         """
         if not os.path.exists(self.path):
             return
-        with open(self.path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    self._events.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+        self._events.extend(iter_events(self.path))
 
     def append(self, event: dict) -> None:
         record = {"ts": time.time(), **event}
@@ -490,9 +464,7 @@ class Compactor:
 
     def tokens(self, messages: list, prompt_tokens: int | None = None) -> int | None:
         """Tokens the next request will use (proxy value preferred)."""
-        if prompt_tokens is not None:
-            return prompt_tokens
-        return estimate_tokens(messages)
+        return current_tokens(messages, prompt_tokens)
 
     def should_compact(self, tokens: int | None) -> bool:
         return tokens is not None and needs_compaction(

@@ -25,6 +25,8 @@ import re
 from collections import deque
 from collections.abc import Callable
 
+from coding_harness.compaction import PRUNED_PLACEHOLDER
+
 # Maximum number of recent actions inspected by the identical-action detector.
 ACTION_WINDOW = 10
 # Number of consecutive identical error outputs that count as a loop.
@@ -95,7 +97,9 @@ def error_signature(content: str) -> str | None:
 def prune_context(messages: list, keep: int = PRUNE_KEEP) -> list[str]:
     """Replace old tool results in ``messages`` with a short placeholder.
 
-    Only the newest ``keep`` tool results are preserved verbatim; the most
+    The placeholder is :data:`coding_harness.compaction.PRUNED_PLACEHOLDER`,
+    so :func:`compaction.prune_tool_outputs` still recognizes pruned
+    outputs. Only the newest ``keep`` tool results are preserved verbatim; the most
     recent tool result is always kept, so the model can still see how its
     latest attempt played out. The placeholders keep the ``tool_call_id``
     linkage intact, so the history stays valid. Returns the list of pruned
@@ -115,7 +119,7 @@ def prune_context(messages: list, keep: int = PRUNE_KEEP) -> list[str]:
         content = message.get("content")
         if not isinstance(content, str):
             content = "" if content is None else str(content)
-        message["content"] = "[... earlier tool output pruned ...]"
+        message["content"] = PRUNED_PLACEHOLDER
         pruned.append(str(message.get("tool_call_id", "")))
     return pruned
 
@@ -326,7 +330,8 @@ def tools_parameter(tools: list, guard: LoopGuard | None = None):
     """
     if guard is None or not guard.tools_disabled():
         return tools
-    return [t for t in tools if t["function"]["name"] not in guard.tools_set()]
+    disabled = guard.tools_set()
+    return [t for t in tools if t["function"]["name"] not in disabled]
 
 
 def loop_tools_note() -> str:

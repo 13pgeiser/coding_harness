@@ -30,6 +30,16 @@ class ToolOutput:
     display: RenderableType | None = None
 
 
+def tail_lines(lines: list, limit: int) -> tuple[list, int]:
+    """Keep the last ``limit`` lines (most recent output matters most).
+
+    Returns ``(kept, hidden)``; a ``limit`` of 0 or less means "no limit".
+    """
+    if limit and len(lines) > limit:
+        return lines[-limit:], len(lines) - limit
+    return lines, 0
+
+
 def format_capped(text: str, style: str = "") -> Text:
     """Render ``text`` as a Text limited to MAX_TOOL_LINES lines.
 
@@ -37,11 +47,7 @@ def format_capped(text: str, style: str = "") -> Text:
     to be dropped, a dim note telling how many lines are hidden is prepended.
     If MAX_TOOL_LINES is 0, all lines are displayed.
     """
-    lines = text.splitlines()
-    hidden = 0
-    if MAX_TOOL_LINES and len(lines) > MAX_TOOL_LINES:
-        hidden = len(lines) - MAX_TOOL_LINES
-        lines = lines[-MAX_TOOL_LINES:]
+    lines, hidden = tail_lines(text.splitlines(), MAX_TOOL_LINES)
     body = Text("\n".join(lines), style=style)
     if hidden:
         return Text.assemble((f"[... {hidden} more line(s) hidden]\n", "dim"), body)
@@ -59,10 +65,7 @@ def render_diff(old: str, new: str, title: str) -> Panel:
             lineterm="",
         )
     )
-    hidden = 0
-    if MAX_TOOL_LINES and len(diff_lines) > MAX_TOOL_LINES:
-        hidden = len(diff_lines) - MAX_TOOL_LINES
-        diff_lines = diff_lines[-MAX_TOOL_LINES:]
+    diff_lines, hidden = tail_lines(diff_lines, MAX_TOOL_LINES)
 
     text = Text()
     if hidden:
@@ -86,12 +89,7 @@ def reasoning_panel(text: str) -> Panel:
     Only the last lines that fit into the terminal window are kept, so the
     box keeps scrolling with the live reasoning stream.
     """
-    lines = text.splitlines()
-    max_lines = max(1, CONSOLE.height - 6)
-    hidden = 0
-    if len(lines) > max_lines:
-        hidden = len(lines) - max_lines
-        lines = lines[-max_lines:]
+    lines, hidden = tail_lines(text.splitlines(), max(1, CONSOLE.height - 6))
     body = Text("\n".join(lines), style="orange1")
     if hidden:
         body = Text.assemble(

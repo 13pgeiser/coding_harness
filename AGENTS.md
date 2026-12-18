@@ -138,7 +138,8 @@ run leaves it behind for the next start.
 - Invalid tool-call arguments (bad JSON) are fed back to the model as a
   tool error.
 - Transient model request failures (agent steps, compaction call) are
-  retried (`MAX_RETRY` = 2, after `RETRY_DELAY` = 5s). A request failure
+  retried with the shared policy in `coding_harness/retry.py`
+  (`MAX_RETRY` = 2, after `RETRY_DELAY` = 5s). A request failure
   that survives the retries ends the run with a clear error message
   instead of a traceback; the same applies to an unreachable proxy at
   startup.
@@ -186,7 +187,7 @@ keep 100% coverage of the `coding_harness` package.
 
 ## Agent tools
 
-The agent (see `coding_harness/main.py`) can use these tools:
+The agent (see `coding_harness/tools.py`) can use these tools:
 
 - `run_shell`: Execute a shell command.
 - `write_file`: Write or overwrite a file.

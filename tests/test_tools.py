@@ -1,4 +1,4 @@
-"""Tests for the low-level helpers and tool implementations in coding_harness.main."""
+"""Tests for the low-level helpers and tool implementations in coding_harness.tools."""
 
 import subprocess
 from unittest import mock
@@ -6,10 +6,10 @@ from unittest import mock
 import pytest
 from rich.panel import Panel
 
-import coding_harness.main as main_module
-from coding_harness.main import (
+import coding_harness.tools as tools_module
+from coding_harness.tokens import count_tokens
+from coding_harness.tools import (
     _cap_content,
-    _count_tokens,
     _kill_process_group,
     _read_text_file,
     _replace_unique,
@@ -164,15 +164,15 @@ def test_run_shell_timeout_kills_process_group(monkeypatch):
     """On timeout the whole process group is SIGKILLed and partial output is kept."""
     killed = []
     monkeypatch.setattr(
-        main_module.subprocess,
+        tools_module.subprocess,
         "Popen",
         lambda *a, **kw: FakeProc(),
     )
     monkeypatch.setattr(
-        main_module.os, "killpg", lambda pid, sig: killed.append((pid, sig))
+        tools_module.os, "killpg", lambda pid, sig: killed.append((pid, sig))
     )
     out = _tool_run_shell({"command": "sleep 1000"})
-    assert killed == [(4242, main_module.signal.SIGKILL)]
+    assert killed == [(4242, tools_module.signal.SIGKILL)]
     assert "partial output" in out.content
     assert "timed out after" in out.content
     assert "Exit code: -9" in out.content
@@ -186,11 +186,11 @@ def test_run_shell_timeout_kill_tolerates_gone_group(monkeypatch):
         raise ProcessLookupError("already gone")
 
     monkeypatch.setattr(
-        main_module.subprocess,
+        tools_module.subprocess,
         "Popen",
         lambda *a, **kw: FakeProc(),
     )
-    monkeypatch.setattr(main_module.os, "killpg", boom)
+    monkeypatch.setattr(tools_module.os, "killpg", boom)
     out = _tool_run_shell({"command": "sleep 1000"})
     assert "timed out after" in out.content
 
@@ -198,7 +198,7 @@ def test_run_shell_timeout_kill_tolerates_gone_group(monkeypatch):
 def test_kill_process_group_tolerates_errors():
     proc = mock.MagicMock()
     with mock.patch.object(
-        main_module.os, "killpg", side_effect=PermissionError
+        tools_module.os, "killpg", side_effect=PermissionError
     ) as kill:
         _kill_process_group(proc)
     kill.assert_called_once()
@@ -206,7 +206,7 @@ def test_kill_process_group_tolerates_errors():
 
 
 def test_run_shell_uses_shell_and_timeout():
-    with mock.patch("coding_harness.main.subprocess.Popen") as popen:
+    with mock.patch("coding_harness.tools.subprocess.Popen") as popen:
         proc = popen.return_value
         proc.communicate.return_value = ("out", "")
         proc.returncode = 0
@@ -215,7 +215,7 @@ def test_run_shell_uses_shell_and_timeout():
     assert args[0] == "true"
     assert kwargs["shell"] is True
     assert kwargs["start_new_session"] is True
-    assert proc.communicate.call_args.kwargs["timeout"] == main_module.SHELL_TIMEOUT
+    assert proc.communicate.call_args.kwargs["timeout"] == tools_module.SHELL_TIMEOUT
 
 
 # --- _tool_write_file -------------------------------------------------------
@@ -539,20 +539,20 @@ def test_cap_content_leaves_short_content_unchanged():
 
 
 def test_cap_content_keeps_tail_when_too_long(monkeypatch):
-    monkeypatch.setattr(main_module, "MAX_TOOL_TOKEN", 10)
+    monkeypatch.setattr(tools_module, "MAX_TOOL_TOKEN", 10)
     text = "word " * 1000
     capped = _cap_content(text)
     assert capped.startswith("[... output truncated to 10 tokens ...]\n")
-    assert main_module._count_tokens(capped.split("\n", 1)[1]) <= 10
+    assert count_tokens(capped.split("\n", 1)[1]) <= 10
 
 
 def test_cap_content_zero_means_no_limit(monkeypatch):
-    monkeypatch.setattr(main_module, "MAX_TOOL_TOKEN", 0)
+    monkeypatch.setattr(tools_module, "MAX_TOOL_TOKEN", 0)
     assert _cap_content("a" * 100000) == "a" * 100000
 
 
 def test_cap_content_fallback_without_encoder(monkeypatch):
-    monkeypatch.setattr(main_module, "MAX_TOOL_TOKEN", 5)
+    monkeypatch.setattr(tools_module, "MAX_TOOL_TOKEN", 5)
     monkeypatch.setattr(
         "coding_harness.tokens.tiktoken.get_encoding",
         mock.Mock(side_effect=ValueError("x")),
@@ -567,12 +567,16 @@ def test_count_tokens_fallback_without_encoder(monkeypatch):
         "coding_harness.tokens.tiktoken.get_encoding",
         mock.Mock(side_effect=ValueError("x")),
     )
-    assert _count_tokens("abcd") == 1
+    assert count_tokens("abcd") == 1
 
 
 def test_cap_content_encoder_none(monkeypatch):
-    monkeypatch.setattr(main_module, "MAX_TOOL_TOKEN", 5)
-    monkeypatch.setattr("coding_harness.main.get_encoder", lambda: None)
+    """The encoder-less char fallback still caps the output to its budget."""
+    monkeypatch.setattr(tools_module, "MAX_TOOL_TOKEN", 5)
+    monkeypatch.setattr(
+        "coding_harness.tokens.tiktoken.get_encoding",
+        mock.Mock(side_effect=ValueError("x")),
+    )
     capped = _cap_content("a" * 100)
     assert capped.startswith("[... output truncated to 5 tokens ...]\n")
 
@@ -580,7 +584,7 @@ def test_cap_content_encoder_none(monkeypatch):
 def test_execute_tool_caps_output_content(tmp_path):
     p = tmp_path / "big.txt"
     p.write_text("x" * 100000, encoding="utf-8")
-    with mock.patch.object(main_module, "MAX_TOOL_TOKEN", 10):
+    with mock.patch.object(tools_module, "MAX_TOOL_TOKEN", 10):
         out = execute_tool("read_file", {"path": str(p)})
     assert out.content.startswith("[... output truncated to 10 tokens ...]\n")
     # The display panel still shows the (line-capped) full output.

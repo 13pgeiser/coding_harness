@@ -1,0 +1,387 @@
+"""The agent's tool implementations and their JSON schemas.
+
+Five tools are offered to the model (see :data:`tools`): ``run_shell``,
+``write_file``, ``read_file``, ``edit_file`` and ``multi_edit``. Every
+tool maps its arguments to a :class:`coding_harness.ui.ToolOutput`:
+``content`` is fed back to the model, ``display`` is the rich renderable
+shown to the human.
+"""
+
+import json
+import os
+import signal
+import subprocess
+from typing import Any
+
+from coding_harness import guard as guard_module
+from coding_harness import ui
+from coding_harness.atomic import write_atomic
+from coding_harness.tokens import cap_tokens
+
+# Timeout for a single run_shell command (seconds).
+SHELL_TIMEOUT = 240
+# Maximum number of tokens of tool output fed back to the model.
+MAX_TOOL_TOKEN = 16384
+
+# The path parameter is shared by four of the five tools.
+_PATH_PARAM = {"type": "string", "description": "File path"}
+
+
+def _fn(name: str, description: str, properties: dict, required: list) -> dict:
+    """Build one OpenAI function-tool definition (shared JSON skeleton)."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
+
+
+# 1. Define the tools the agent can use
+tools: list[dict[str, Any]] = [
+    _fn(
+        "run_shell",
+        "Execute a shell command (e.g., run python scripts, pytest, ls, git).",
+        {"command": {"type": "string", "description": "The bash command to run"}},
+        ["command"],
+    ),
+    _fn(
+        "write_file",
+        "Write or overwrite a file with given content.",
+        {
+            "path": _PATH_PARAM,
+            "content": {"type": "string", "description": "Content to write"},
+        },
+        ["path", "content"],
+    ),
+    _fn(
+        "read_file",
+        "Read the contents of a file. Optionally read only a range of lines "
+        "(1-based, inclusive) via start_line/end_line.",
+        {
+            "path": _PATH_PARAM,
+            "start_line": {
+                "type": "integer",
+                "description": "First line to read (1-based, inclusive). "
+                "Defaults to the first line.",
+            },
+            "end_line": {
+                "type": "integer",
+                "description": "Last line to read (1-based, inclusive). "
+                "Defaults to the last line of the file.",
+            },
+        },
+        ["path"],
+    ),
+    _fn(
+        "edit_file",
+        "Replace an exact string in a file with a new string. The old_str must "
+        "match the file content exactly (including whitespace and indentation) "
+        "and must occur exactly once; otherwise the edit is refused. Prefer "
+        "including enough surrounding context to make old_str unique.",
+        {
+            "path": _PATH_PARAM,
+            "old_str": {
+                "type": "string",
+                "description": "Exact text to replace (must be unique in the file)",
+            },
+            "new_str": {"type": "string", "description": "Replacement text"},
+        },
+        ["path", "old_str", "new_str"],
+    ),
+    _fn(
+        "multi_edit",
+        "Apply several exact-string replacements to one file in a single call. "
+        "Each edit's old_str must match the file content exactly (including "
+        "whitespace and indentation). Edits are applied in order and the file "
+        "is only written if ALL edits succeed; on the first failure the file "
+        "is left untouched and an error describing the failed edit is returned.",
+        {
+            "path": _PATH_PARAM,
+            "edits": {
+                "type": "array",
+                "description": "List of edits to apply, in order",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_str": {
+                            "type": "string",
+                            "description": "Exact text to replace",
+                        },
+                        "new_str": {
+                            "type": "string",
+                            "description": "Replacement text",
+                        },
+                    },
+                    "required": ["old_str", "new_str"],
+                },
+            },
+        },
+        ["path", "edits"],
+    ),
+]
+
+
+def tool_names(tools_list: list | None = None) -> list[str]:
+    """The names of the tools (in schema order)."""
+    return [
+        tool["function"]["name"]
+        for tool in (tools if tools_list is None else tools_list)
+    ]
+
+
+# 2. Implement the tool functions locally
+def _require(args: dict, *names: str) -> None:
+    """Raise a clear error if a required argument is missing or not a string."""
+    for name in names:
+        if name not in args:
+            raise ValueError(f"missing required argument '{name}'")
+        if not isinstance(args[name], str):
+            raise TypeError(f"argument '{name}' must be a string")
+
+
+def _read_text_file(path: str) -> str:
+    """Read a file as UTF-8 text with clear errors for common problems."""
+    if os.path.isdir(path):
+        raise ValueError(f"'{path}' is a directory, not a file")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        raise ValueError(f"file not found: '{path}'") from None
+    except IsADirectoryError:
+        raise ValueError(f"'{path}' is a directory, not a file") from None
+    except UnicodeDecodeError:
+        raise ValueError(f"file '{path}' is not valid UTF-8 text") from None
+    except PermissionError:
+        raise ValueError(f"permission denied reading '{path}'") from None
+
+
+def _to_int(value, name: str) -> int:
+    """Coerce a model-provided value to a positive int, or fail clearly."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise TypeError(f"argument '{name}' must be an integer")
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"argument '{name}' must be an integer, got: {value!r}"
+        ) from None
+    if result < 1:
+        raise ValueError(f"argument '{name}' must be >= 1, got: {result}")
+    return result
+
+
+def _tool_run_shell(args: dict) -> ui.ToolOutput:
+    """Run a shell command in its own process group.
+
+    On timeout the whole process group is SIGKILLed, so no dangling child
+    processes are left behind. Partial output written before the timeout is
+    still reported; non-zero exit codes are included in the result.
+    """
+    _require(args, "command")
+    proc = subprocess.Popen(
+        args["command"],
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,  # own process group: nothing dangles behind
+    )
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=SHELL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_process_group(proc)
+        stdout, stderr = proc.communicate()
+        stderr = (stderr or "") + f"Command timed out after {SHELL_TIMEOUT}s."
+    content = f"STDOUT:\n{stdout or ''}\nSTDERR:\n{stderr or ''}"
+    if proc.returncode != 0:
+        content += f"\nExit code: {proc.returncode}"
+    return ui.ToolOutput(
+        content=content,
+        display=ui.shell_panel(stdout or "", stderr or "", timed_out=timed_out),
+    )
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the whole process group led by ``proc``; reap the direct child."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    proc.wait()
+
+
+def _write_atomic(path: str, content: str) -> None:
+    """Write a file atomically (see :func:`coding_harness.atomic.write_atomic`)."""
+    write_atomic(path, content)
+
+
+def _tool_write_file(args: dict) -> ui.ToolOutput:
+    _require(args, "path", "content")
+    _write_atomic(args["path"], args["content"])
+    message = f"Successfully wrote to {args['path']}"
+    return ui.ToolOutput(content=message, display=ui.tool_panel(message, "write_file"))
+
+
+def _tool_read_file(args: dict) -> ui.ToolOutput:
+    _require(args, "path")
+    path = args["path"]
+    content = _read_text_file(path)
+
+    start_line = args.get("start_line")
+    end_line = args.get("end_line")
+    if start_line is None and end_line is None:
+        return ui.ToolOutput(
+            content=content,
+            display=ui.tool_panel(content, f"read_file: {path}"),
+        )
+
+    lines = content.splitlines(keepends=True)
+    total = len(lines)
+    if total == 0:
+        message = f"Error: file '{path}' is empty"
+        return ui.ToolOutput(
+            content=message, display=ui.error_panel(message, f"read_file: {path}")
+        )
+
+    start = 1 if start_line is None else _to_int(start_line, "start_line")
+    end = total if end_line is None else _to_int(end_line, "end_line")
+
+    if start > total:
+        raise ValueError(
+            f"start_line {start} is beyond the end of '{path}' ({total} lines)"
+        )
+    if end < start:
+        raise ValueError(f"end_line {end} must not be smaller than start_line {start}")
+    end = min(end, total)
+
+    selected = "".join(lines[start - 1 : end])
+    return ui.ToolOutput(
+        content=f"File '{path}', lines {start}-{end} of {total}:\n{selected}",
+        display=ui.tool_panel(selected, f"read_file: {path}"),
+    )
+
+
+def _replace_unique(content: str, old_str: str, new_str: str, context: str) -> str:
+    """Replace old_str in content, requiring it to occur exactly once."""
+    if old_str == "":
+        raise ValueError(f"{context}: 'old_str' must not be empty")
+    count = content.count(old_str)
+    if count == 0:
+        raise ValueError(
+            f"{context}: 'old_str' was not found in the file. Make sure it matches "
+            "the file content exactly, including whitespace and indentation "
+            "(read the file first if you are unsure)."
+        )
+    if count > 1:
+        raise ValueError(
+            f"{context}: 'old_str' occurs {count} times, so the replacement is "
+            "ambiguous. Include more surrounding context so it is unique."
+        )
+    return content.replace(old_str, new_str, 1)
+
+
+def _tool_edit_file(args: dict) -> ui.ToolOutput:
+    _require(args, "path", "old_str", "new_str")
+    path = args["path"]
+    content = _read_text_file(path)
+    new_content = _replace_unique(
+        content, args["old_str"], args["new_str"], f"edit_file('{path}')"
+    )
+    _write_atomic(path, new_content)
+    return ui.ToolOutput(
+        content=f"Successfully edited {path}",
+        display=ui.render_diff(content, new_content, f"edit_file: {path}"),
+    )
+
+
+def _tool_multi_edit(args: dict) -> ui.ToolOutput:
+    _require(args, "path")
+    path = args["path"]
+    if "edits" not in args:
+        raise ValueError("missing required argument 'edits'")
+    edits = args["edits"]
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("argument 'edits' must be a non-empty list of edits")
+    for i, edit in enumerate(edits):
+        if not isinstance(edit, dict):
+            raise TypeError(
+                f"edit #{i + 1} must be an object with 'old_str' and 'new_str'"
+            )
+        _require(edit, "old_str", "new_str")
+
+    old_content = _read_text_file(path)
+    content = old_content
+    # Apply all edits in memory first; write only if every edit succeeds.
+    for i, edit in enumerate(edits):
+        content = _replace_unique(
+            content,
+            edit["old_str"],
+            edit["new_str"],
+            f"multi_edit('{path}', edit #{i + 1})",
+        )
+    _write_atomic(path, content)
+    return ui.ToolOutput(
+        content=f"Successfully applied {len(edits)} edit(s) to {path}",
+        display=ui.render_diff(old_content, content, f"multi_edit: {path}"),
+    )
+
+
+_TOOL_FUNCTIONS = {
+    "run_shell": _tool_run_shell,
+    "write_file": _tool_write_file,
+    "read_file": _tool_read_file,
+    "edit_file": _tool_edit_file,
+    "multi_edit": _tool_multi_edit,
+}
+
+
+def _cap_content(content: str) -> str:
+    """Limit tool output fed back to the model to MAX_TOOL_TOKEN tokens."""
+    return cap_tokens(content, MAX_TOOL_TOKEN)
+
+
+def execute_tool(name: str, args: dict) -> ui.ToolOutput:
+    try:
+        func = _TOOL_FUNCTIONS.get(name)
+        if func is None:
+            known = ", ".join(_TOOL_FUNCTIONS)
+            return ui.ToolOutput(
+                content=f"Error: unknown tool '{name}'. Known tools: {known}"
+            )
+        if not isinstance(args, dict):
+            return ui.ToolOutput(
+                content=f"Error: arguments for '{name}' must be an object"
+            )
+        output = func(args)
+    except Exception as e:  # noqa: BLE001 - tool failures are reported back to the model
+        return ui.ToolOutput(content=f"Error executing {name}: {e!s}")
+    output.content = _cap_content(output.content)
+    return output
+
+
+def _tool_call_state(name: str, arguments: str) -> dict[str, str | None]:
+    """Snapshot the hashes of files a tool call is about to touch.
+
+    Only file-modifying tools are snapshotted (their arguments name the
+    path); files that cannot be read yield None for that path.
+    """
+    if name not in guard_module.EDIT_TOOLS:
+        return {}
+    try:
+        args = json.loads(arguments)
+        path = args["path"]
+        if not isinstance(path, str):
+            return {}
+    except (json.JSONDecodeError, ValueError, KeyError, TypeError):
+        return {}
+    return {path: guard_module.hash_file(path)}
