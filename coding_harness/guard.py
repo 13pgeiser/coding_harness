@@ -1,9 +1,13 @@
 """Loop & repetition detection: the harness acts as a referee for the model.
 
-Three detectors watch the tool calls of a run:
+Four detectors watch the tool calls of a run:
 
 * :class:`ActionTracker` — blocks an identical tool call (same name + exact
   arguments) when it is repeated within the last ``window`` actions.
+* :class:`NearRepeatTracker` — blocks a near-duplicate tool call: a long
+  ``run_shell`` command that is almost identical (>= ``NEAR_REPEAT_RATIO``)
+  to one in the recent window catches loops where the model keeps editing
+  the same script with a one-token tweak instead of changing strategy.
 * :class:`OscillationTracker` — flags a cycle of file states (A -> B -> A)
   for file-modifying tools, based on the file hashes across turns.
 * :class:`ErrorTracker` — flags when the same error output (e.g. a compiler
@@ -19,6 +23,7 @@ Three detectors watch the tool calls of a run:
   forcing a text-only reflection or diagnosis.
 """
 
+import difflib
 import hashlib
 import json
 import re
@@ -31,6 +36,13 @@ from coding_harness.compaction import PRUNED_PLACEHOLDER
 ACTION_WINDOW = 10
 # Number of consecutive identical error outputs that count as a loop.
 ERROR_REPEAT_LIMIT = 3
+# Minimum similarity ratio (0..1) for two tool calls to count as a
+# near-duplicate, and the minimum length of the arguments they must share.
+# The length floor keeps short commands free: "make check" vs "make release"
+# is a legitimate variation, while a near-identical multi-line script is a
+# loop even when its hash differs.
+NEAR_REPEAT_RATIO = 0.85
+NEAR_REPEAT_MIN_LENGTH = 200
 
 # Tools that modify files; they are disabled while the reflection lock is on.
 EDIT_TOOLS = frozenset({"write_file", "edit_file", "multi_edit"})
@@ -155,6 +167,9 @@ class LoopGuard:
         self.error_repeat_limit = error_repeat_limit
         self._file_hash = file_hash or hash_file
         self._actions: deque[tuple[str, str]] = deque(maxlen=window)
+        # Raw argument texts of the recent run_shell calls (deque, same
+        # maxlen): near-duplicate detection compares texts, not hashes.
+        self._shell_args: deque[str] = deque(maxlen=window)
         self._oscillation: dict[str, tuple[dict, dict]] = {}
         self._last_signature: str | None = None
         self._last_signature_count = 0
@@ -226,6 +241,26 @@ class LoopGuard:
                     message = _EDIT_INTERVENTION.format(kind="command")
                 return LoopAction("repeat", message, tool_name=name, prune=True)
 
+        # 2b. Near-duplicate run_shell command within the window: the model
+        # keeps tweaking the same long script (one constant, one token) instead
+        # of changing its strategy. Only long commands are compared, so short
+        # legitimate variations ("make check" vs "make release") pass.
+        if name == "run_shell" and len(arguments) >= NEAR_REPEAT_MIN_LENGTH:
+            for old_arguments in self._shell_args:
+                if (
+                    len(old_arguments) >= NEAR_REPEAT_MIN_LENGTH
+                    and difflib.SequenceMatcher(
+                        None, old_arguments, arguments, autojunk=False
+                    ).ratio()
+                    >= NEAR_REPEAT_RATIO
+                ):
+                    return LoopAction(
+                        "repeat",
+                        _EDIT_INTERVENTION.format(kind="command"),
+                        tool_name=name,
+                        prune=True,
+                    )
+
         # 3. Repeated identical failing output (tracked after execution).
         if self._last_signature_count >= self.error_repeat_limit:
             return LoopAction(
@@ -251,6 +286,8 @@ class LoopGuard:
             return
         key = action_key(name, arguments)
         self._actions.append((name, key))
+        if name == "run_shell":
+            self._shell_args.append(arguments)
 
         if name in EDIT_TOOLS and state:
             before = {
@@ -314,6 +351,7 @@ class LoopGuard:
         tools.
         """
         self._actions.clear()
+        self._shell_args.clear()
         self._oscillation.clear()
         self._last_signature = None
         self._last_signature_count = 0
