@@ -1,5 +1,6 @@
 """Tests for the agent loop, streaming, CLI parsing and entry point."""
 
+import io
 import json
 import os
 import runpy
@@ -769,8 +770,6 @@ def test_is_docker_detects_dockerenv(monkeypatch):
 
 
 def test_is_docker_detects_docker_cgroup(monkeypatch):
-    import io
-
     from coding_harness.main import is_docker
 
     monkeypatch.setattr("os.path.exists", lambda p: False)
@@ -781,8 +780,6 @@ def test_is_docker_detects_docker_cgroup(monkeypatch):
 
 
 def test_is_docker_detects_containerd_cgroup(monkeypatch):
-    import io
-
     from coding_harness.main import is_docker
 
     monkeypatch.setattr("os.path.exists", lambda p: False)
@@ -794,8 +791,6 @@ def test_is_docker_detects_containerd_cgroup(monkeypatch):
 
 
 def test_is_docker_false_outside_container(monkeypatch):
-    import io
-
     from coding_harness.main import is_docker
 
     monkeypatch.setattr("os.path.exists", lambda p: False)
@@ -849,15 +844,22 @@ def test_main_no_banner_inside_docker(capsys):
 # --- prompt handling ---------------------------------------------------------
 
 
-def _run_main_real(argv, models=None):
-    """Run main() with only OpenAI and run_agent patched (input builtins kept)."""
+def _run_main_real(argv, models=None, session_path_value=None):
+    """Run main() with OpenAI and run_agent patched (input builtins kept).
+
+    ``session_path`` overrides the location of the session log file
+    (None by default, i.e. "no session").
+    """
     client = mock.MagicMock()
     client.models.list.return_value = mock.MagicMock(data=models or [])
     with (
         mock.patch.object(sys, "argv", ["coding_harness"] + argv),
         mock.patch("coding_harness.main.OpenAI", return_value=client),
         mock.patch("coding_harness.main.run_agent"),
-        mock.patch("coding_harness.main.session_path", return_value=None),
+        mock.patch(
+            "coding_harness.main.session_path",
+            return_value=session_path_value,
+        ),
     ):
         main()
     return client
@@ -1362,13 +1364,55 @@ def test_main_max_context_without_model_limit(capsys, tmp_path):
 def test_main_creates_session_log(tmp_path):
     from coding_harness.main import SESSION_FILE
 
-    _run_main(
-        ["--model", "m", "--prompt", "p"],
-        models=[SimpleNamespace(id="m")],
-        tmp_path=tmp_path,
-    )
     path = os.path.join(str(tmp_path), SESSION_FILE)
-    assert os.path.isfile(path)
+    seen = []
+
+    def spy(*args, **kwargs):
+        # The session file exists while the agent run is going ...
+        seen.append(os.path.isfile(path))
+
+    client = mock.MagicMock()
+    client.models.list.return_value = mock.MagicMock(
+        data=[SimpleNamespace(id="m", max_model_len=10)]
+    )
+    with (
+        mock.patch.object(
+            sys, "argv", ["coding_harness", "--model", "m", "--prompt", "p"]
+        ),
+        mock.patch("os.getcwd", return_value=str(tmp_path)),
+        mock.patch("coding_harness.main.OpenAI", return_value=client),
+        mock.patch("coding_harness.main.run_agent", side_effect=spy),
+        mock.patch("builtins.input", side_effect=EOFError),
+    ):
+        main()
+    assert seen == [True]
+    # ... and it is deleted on a clean exit.
+    assert not os.path.exists(path)
+
+
+def test_session_log_kept_after_crash(tmp_path):
+    """An aborted run (crash) leaves the session file for a later resume."""
+
+    class Boom(Exception):
+        pass
+
+    client = mock.MagicMock()
+    client.models.list.return_value = mock.MagicMock(
+        data=[SimpleNamespace(id="m", max_model_len=10)]
+    )
+    with (
+        mock.patch.object(
+            sys, "argv", ["coding_harness", "--model", "m", "--prompt", "p"]
+        ),
+        mock.patch("os.getcwd", return_value=str(tmp_path)),
+        mock.patch("coding_harness.main.OpenAI", return_value=client),
+        mock.patch("coding_harness.main.run_agent", side_effect=Boom),
+        pytest.raises(Boom),
+    ):
+        main()
+    from coding_harness.main import SESSION_FILE
+
+    assert os.path.isfile(os.path.join(str(tmp_path), SESSION_FILE))
 
 
 def test_main_session_log_failure_is_tolerated(tmp_path):
@@ -1444,6 +1488,258 @@ def test_run_tool_call_logs_timeout_message(tmp_path):
     assert result is None
     assert messages[-1]["content"].startswith("Error: read_file was not executed")
     assert [e["type"] for e in log.events()] == ["message"]
+
+
+# --- session resume ------------------------------------------------------------
+
+
+def test_confirm_yes_no_default(monkeypatch):
+    from coding_harness.main import confirm
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    assert confirm("Q?", True) is True
+    assert confirm("Q?", False) is False
+
+
+def test_confirm_parses_answers(monkeypatch):
+    from coding_harness.main import confirm
+
+    answers = iter(["y", "n", "YES", "no", "q?", "x", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    assert confirm("Q?", False) is True
+    assert confirm("Q?", True) is False
+    assert confirm("Q?", False) is True
+    assert confirm("Q?", True) is False
+    # An invalid answer re-asks; the re-prompt itself is invalid ("q?").
+    assert confirm("Q?", True) is True
+
+
+def test_confirm_eof_or_interrupt_uses_default(monkeypatch):
+    from coding_harness.main import confirm
+
+    def raise_eof(prompt=""):
+        raise EOFError
+
+    def raise_interrupt(prompt=""):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", raise_eof)
+    assert confirm("Q?", True) is True
+    monkeypatch.setattr("builtins.input", raise_interrupt)
+    assert confirm("Q?", False) is False
+
+
+def test_repair_tool_responses_adds_missing_tools():
+    from coding_harness.main import repair_tool_responses
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                },
+                {
+                    "id": "c2",
+                    "type": "function",
+                    "function": {"name": "write_file", "arguments": "{}"},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "done"},
+    ]
+    repair_tool_responses(messages)
+    assert len(messages) == 3
+    assert messages[-1]["tool_call_id"] == "c2"
+    assert messages[-1]["content"].startswith("Error:")
+    assert "write_file" in messages[-1]["content"]
+
+
+def test_repair_tool_responses_leaves_complete_history():
+    from coding_harness.main import repair_tool_responses
+
+    messages = [
+        {"role": "user", "content": "goal"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read_file"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "done"},
+        {"role": "assistant", "content": "all done"},
+    ]
+    before = [dict(m) for m in messages]
+    repair_tool_responses(messages)
+    assert messages == before
+
+
+def test_resume_session_without_file(tmp_path):
+    from coding_harness.main import resume_session
+
+    assert resume_session(str(tmp_path / "nope.jsonl"), True) is None
+
+
+def test_resume_session_declined(monkeypatch):
+    from coding_harness import main as main_module
+
+    monkeypatch.setattr(main_module, "confirm", lambda message, default: False)
+    assert main_module.resume_session("any-file", True) is None
+
+
+def test_resume_session_empty_or_unreadable(monkeypatch, tmp_path):
+    from coding_harness import main as main_module
+
+    monkeypatch.setattr(main_module, "confirm", lambda message, default: True)
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert main_module.resume_session(str(empty), True) is None
+    assert main_module.resume_session(str(tmp_path / "missing.jsonl"), True) is None
+
+    # An unreadable file (OSError) starts a fresh session instead.
+    broken = tmp_path / "broken.jsonl"
+    broken.write_text("", encoding="utf-8")
+
+    def boom(path):
+        raise OSError("read failed")
+
+    monkeypatch.setattr(main_module, "replay_messages", boom)
+    assert main_module.resume_session(str(broken), True) is None
+
+
+def test_resume_session_replays_and_repairs(monkeypatch, tmp_path):
+    from coding_harness import main as main_module
+
+    session = tmp_path / "session.jsonl"
+    events = [
+        {
+            "type": "message",
+            "role": "system",
+            "message": {"role": "system", "content": "sys"},
+        },
+        {"type": "compaction", "summary": "s"},
+        {
+            "type": "message",
+            "role": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "run_shell", "arguments": "{}"},
+                    }
+                ],
+            },
+        },
+    ]
+    session.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    monkeypatch.setattr(main_module, "confirm", lambda message, default: True)
+    messages = main_module.resume_session(str(session), True)
+    assert [m["role"] for m in messages] == ["system", "assistant", "tool"]
+    assert messages[-1]["tool_call_id"] == "c1"
+
+
+def _write_session(tmp_path, messages):
+    """Write ``messages`` as a session file; returns its path."""
+    from coding_harness.main import SESSION_FILE
+
+    session = os.path.join(tmp_path, SESSION_FILE)
+    with open(session, "w", encoding="utf-8") as f:
+        for role, content in messages:
+            event = {
+                "type": "message",
+                "role": role,
+                "message": {"role": role, "content": content},
+            }
+            f.write(json.dumps(event) + "\n")
+    return session
+
+
+def test_main_resume_asks_and_reuses_history(monkeypatch, capsys):
+    """An existing session file is offered for resume; 'y' reuses it."""
+    tmp_path = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp_path)
+    session = _write_session(tmp_path, [("system", "sys"), ("user", "old goal")])
+    asked = []
+
+    def fake_input(prompt=""):
+        asked.append(prompt)
+        if prompt.startswith("Resume"):
+            return "y"
+        if prompt.startswith("> "):
+            raise EOFError  # ends the follow-up loop
+        return ""  # _ask_prompt(): an empty fresh prompt
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    # stdin is a TTY: _ask_prompt() uses input() too (never read()).
+    monkeypatch.setattr("sys.stdin", _FakeStdin(is_tty=True))
+    _run_main_real(
+        ["--model", "m"],
+        models=[SimpleNamespace(id="m", max_model_len=10)],
+        session_path_value=session,
+    )
+    assert any(prompt.startswith("Resume previous session?") for prompt in asked)
+    # A clean exit deleted the session file.
+    assert not os.path.exists(session)
+
+
+def test_main_resume_declined_starts_fresh(monkeypatch):
+    """'n' ignores the old session file and starts a new conversation."""
+    tmp_path = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp_path)
+    session = _write_session(tmp_path, [("user", "old goal")])
+    asked = []
+
+    def fake_input(prompt=""):
+        asked.append(prompt)
+        if prompt.startswith("Resume"):
+            return "n"
+        if prompt.startswith("> "):
+            raise EOFError  # ends the follow-up loop
+        return ""  # _ask_prompt(): an empty fresh prompt
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr("sys.stdin", _FakeStdin(is_tty=True))
+    _run_main_real(
+        ["--model", "m"],
+        models=[SimpleNamespace(id="m", max_model_len=10)],
+        session_path_value=session,
+    )
+    assert any(prompt.startswith("Resume previous session?") for prompt in asked)
+    # The fresh session is written (and deleted on exit).
+    assert not os.path.exists(session)
+
+
+def test_main_resume_defaults_to_yes_with_exit(monkeypatch):
+    """--exit never blocks: the default answer resumes the session."""
+    tmp_path = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp_path)
+
+    session = _write_session(tmp_path, [("user", "old goal")])
+    asked = []
+
+    def fake_input(prompt=""):
+        asked.append(prompt)
+        return ""  # the empty answer takes the default
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr("sys.stdin", _FakeStdin(is_tty=True))
+    _run_main_real(
+        ["--model", "m", "--exit"],
+        models=[SimpleNamespace(id="m", max_model_len=10)],
+        session_path_value=session,
+    )
+    # The question was shown, but the (empty) answer takes the default: yes.
+    assert any("Resume previous session?" in prompt for prompt in asked)
+    assert "[Y/n]" in asked[0]
+    # The resumed session ends with a clean exit: the file is deleted.
+    assert not os.path.exists(session)
 
 
 def test_show_summary_prints_panel(capsys):

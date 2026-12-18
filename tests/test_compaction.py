@@ -18,6 +18,7 @@ from coding_harness.compaction import (
     message_tokens,
     needs_compaction,
     prune_tool_outputs,
+    replay_messages,
     safe_boundary,
     summary_hash,
     transcript_of,
@@ -334,6 +335,85 @@ def test_session_log_events_since(tmp_path):
     assert len(log.events_since(-1)) == 3
     assert len(log.events_since(1)) == 1
     assert log.events_since(2) == []
+
+
+def test_session_log_reloads_existing_file(tmp_path):
+    """A resumed session does not duplicate the previously logged events."""
+    path = str(tmp_path / "session.jsonl")
+    first = SessionLog(path)
+    first.log_message(msg("user", "hello"))
+    first.append({"type": "compaction"})
+    second = SessionLog(path)  # resumes the same file
+    second.log_message(msg("assistant", "world"))
+    with open(path, encoding="utf-8") as f:
+        lines = [json.loads(line) for line in f]
+    assert [e["type"] for e in lines] == ["message", "compaction", "message"]
+    assert lines[0]["message"]["content"] == "hello"
+
+
+def test_session_log_load_skips_damaged_lines(tmp_path):
+    path = str(tmp_path / "session.jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('{"type": "message", "message": {"role": "user"}}\n')
+        f.write("{broken\n")  # a crashed write: half a JSON line
+        f.write("\n")  # an empty line
+    log = SessionLog(path)
+    assert len(log.events()) == 1
+
+
+def test_session_log_delete(tmp_path):
+    path = str(tmp_path / "session.jsonl")
+    log = SessionLog(path)
+    log.log_message(msg("user", "hello"))
+    log.delete()
+    assert not os.path.exists(path)
+    assert log.events() == []
+    log.delete()  # deleting twice is fine
+
+
+def test_session_log_missing_file_starts_empty(tmp_path):
+    log = SessionLog(str(tmp_path / "does-not-exist.jsonl"))
+    assert log.events() == []
+
+
+# --- replay_messages -------------------------------------------------------------
+
+
+def test_replay_messages_extracts_only_message_events(tmp_path):
+    path = str(tmp_path / "session.jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "compaction", "summary": "s"}) + "\n")
+        f.write(
+            json.dumps(
+                {"type": "message", "role": "user", "message": msg("user", "goal")}
+            )
+            + "\n"
+        )
+        f.write(json.dumps({"type": "prune", "tool_outputs_pruned": 2}) + "\n")
+        f.write(
+            json.dumps(
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "message": msg("assistant", "checkpoint"),
+                }
+            )
+            + "\n"
+        )
+    assert replay_messages(path) == [
+        msg("user", "goal"),
+        msg("assistant", "checkpoint"),
+    ]
+
+
+def test_replay_messages_skips_broken_lines(tmp_path):
+    path = str(tmp_path / "session.jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("{truncated\n")
+        f.write("\n")  # an empty line
+        f.write(json.dumps({"type": "message", "message": "not a dict"}) + "\n")
+        f.write(json.dumps({"type": "message", "message": msg("user", "ok")}) + "\n")
+    assert replay_messages(path) == [msg("user", "ok")]
 
 
 # --- Compactor: budget ---------------------------------------------------------------

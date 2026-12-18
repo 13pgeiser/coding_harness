@@ -304,17 +304,66 @@ def _write_atomic(path: str, content: str) -> None:
     os.replace(tmp_path, path)
 
 
+def replay_messages(path: str) -> list[dict]:
+    """Extract the conversation messages from a session file (resume support).
+
+    Only ``type: "message"`` events are returned; metadata events such as
+    ``compaction`` or ``prune`` are skipped (the compacted ``messages``
+    list is self-contained, so a resume run does not need the old events
+    bookkeeping for compaction correctness). Damaged lines (e.g. a crash
+    in the middle of a write) are skipped, so a resume never fails.
+    """
+    messages: list[dict] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") != "message":
+                continue
+            message = event.get("message")
+            if isinstance(message, dict):
+                messages.append(message)
+    return messages
+
+
 class SessionLog:
     """Append-only JSON-lines log of every conversation exchange.
 
     Each line tags one event by ``type`` (``message``, ``compaction``,
     ``prune``, ...), so the exchanges of a session can be replayed and
     the compaction points inspected. The log is written atomically.
+
+    When the file already exists (a resumed session), the previously
+    logged events are loaded; the whole file is rewritten on every append,
+    so they would otherwise be duplicated.
     """
 
     def __init__(self, path: str):
         self.path = path
         self._events: list[dict] = []
+        self.load()
+
+    def load(self) -> None:
+        """Load events from an existing session file (if any).
+
+        A damaged line is skipped; a missing file simply starts a new log.
+        """
+        if not os.path.exists(self.path):
+            return
+        with open(self.path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    self._events.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
 
     def append(self, event: dict) -> None:
         record = {"ts": time.time(), **event}
@@ -338,6 +387,14 @@ class SessionLog:
     def events_since(self, compaction_index: int) -> list[dict]:
         """Events after the compaction at ``compaction_index`` (-1: from start)."""
         return self._events[compaction_index + 1 :]
+
+    def delete(self) -> None:
+        """Remove the session file (and reset the in-memory events)."""
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        self._events = []
 
 
 def summary_hash(text: str) -> str:

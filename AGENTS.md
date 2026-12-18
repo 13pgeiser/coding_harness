@@ -104,6 +104,19 @@ the token budget (`coding_harness/compaction.py`):
   `guard.py` is cleared: the model continues from the checkpoint, so the
   harness restarts "fresh".
 
+## Resumable sessions
+
+If the session file exists at startup (a previous run was interrupted by a
+crash, Ctrl-C or SIGTERM), the harness asks **"Resume previous session?
+[Y/n]"** — the default is `y` with `--exit`, so non-interactive TASK.md
+runs never block; answering `n` starts a fresh session instead. On resume,
+only `type: "message"` events are replayed (`replay_messages`); damaged
+lines are skipped, and assistant `tool_calls` whose `tool` responses were
+never logged (interrupted during tool execution) are completed with an
+error message, so the replayed history is valid again. The session file is
+deleted on a clean exit; an interrupted run leaves it behind for the next
+start.
+
 ## Robustness
 
 - Every agent step is cancelled when it exceeds `--step-timeout`

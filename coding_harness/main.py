@@ -12,7 +12,12 @@ from openai import OpenAI
 
 from coding_harness import guard as guard_module
 from coding_harness import ui
-from coding_harness.compaction import Compactor, SessionLog, estimate_tokens
+from coding_harness.compaction import (
+    Compactor,
+    SessionLog,
+    estimate_tokens,
+    replay_messages,
+)
 from coding_harness.tokens import count_tokens as _count_tokens
 from coding_harness.tokens import get_encoder
 from coding_harness.ui import ToolOutput
@@ -871,6 +876,82 @@ def session_path() -> str | None:
     return path
 
 
+def repair_tool_responses(messages: list) -> None:
+    """Fix an assistant tool call whose tool responses never got logged.
+
+    When a run is aborted *during* tool execution, the session log ends
+    with an assistant message carrying ``tool_calls`` whose ``tool``
+    responses are missing; inference servers reject such a history. Every
+    missing response is completed with an error message, so the replayed
+    history is valid again.
+    """
+    responded: set = {
+        m.get("tool_call_id")
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "tool"
+    }
+    for message in messages:
+        if not (isinstance(message, dict) and message.get("role") == "assistant"):
+            continue
+        for call in message.get("tool_calls") or []:
+            call_id = call.get("id")
+            if call_id is None or call_id in responded:
+                continue
+            responded.add(call_id)
+            name = (call.get("function") or {}).get("name", "the tool")
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": (
+                        f"Error: the result of {name} was never recorded: the "
+                        "previous run was interrupted during tool execution. "
+                        "Re-run the call if you still need its result."
+                    ),
+                }
+            )
+
+
+def confirm(message: str, default: bool) -> bool:
+    """Ask a yes/no question; the answer of ``default`` ends an empty reply."""
+    suffix = "[Y/n]" if default else "[y/N]"
+    while True:
+        try:
+            answer = input(f"{message} {suffix} ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return default
+        if not answer:
+            # An empty reply takes the default; ``input("")`` reads stdin,
+            # which must not raise even when output is captured (tests).
+            return default
+        if answer in ("y", "yes"):
+            return True
+        if answer in ("n", "no"):
+            return False
+        print("Please answer 'y' or 'n'.")
+
+
+def resume_session(path: str | None, default: bool) -> list | None:
+    """Ask whether to resume the session at ``path``; return its messages.
+
+    None when there is no session file, the user declined, the file is
+    unreadable or it holds no usable messages (a fresh session is started
+    in all those cases).
+    """
+    if path is None or not os.path.exists(path):
+        return None
+    if not confirm("Resume previous session?", default):
+        return None
+    try:
+        messages = replay_messages(path)
+    except OSError:
+        messages = []
+    repair_tool_responses(messages)
+    if not messages:
+        return None
+    return messages
+
+
 def main() -> None:
     args = parse_args()
 
@@ -919,42 +1000,49 @@ def main() -> None:
         except OSError:
             session_log = None
 
-    tool_names = [tool["function"]["name"] for tool in tools]
-    prompt = f"You are {model}, an expert senior software engineer.\n"
-    prompt += "Your goal is to provide accurate, production-ready code and concise technical guidance.\n"
-    prompt += f"Current directory: {os.getcwd()}\n"
-    prompt += f"You can use the following tools: {', '.join(tool_names)}\n"
-    prompt += (
-        f"Note: run_shell commands are executed with a timeout of {SHELL_TIMEOUT}s.\n"
-    )
-    prompt += "Read AGENTS.md if it exists.\n"
-
+    # An existing session file: offer to resume it (the default is "yes"
+    # for --exit, so a non-interactive TASK.md-style run never blocks).
+    system_prompt = "You are an autonomous coding agent. Use the provided tools to write, test, and debug code until the user's task is fully verified."
+    initial_messages: list | None = None
     task_md = os.path.exists("TASK.md")
-    if task_md and args.prompt is None:
-        # No explicit prompt: run TASK.md right away, without interaction.
-        prompt += "Implement TASK.md\n"
-        extra = ""
-    else:
-        if task_md:
-            prompt += "Implement TASK.md\n"
-        extra = args.prompt if args.prompt is not None else _ask_prompt()
-        if extra:
-            prompt += extra + "\n"
-
-    if not is_docker():
-        ui.CONSOLE.print(ui.docker_banner())
-    ui.CONSOLE.print(prompt)
-
-    messages = [
-        {
-            "role": "system",
-            "content": "You are an autonomous coding agent. Use the provided tools to write, test, and debug code until the user's task is fully verified.",
-        },
-        {"role": "user", "content": prompt},
-    ]
+    extra = ""
     if session_log is not None:
-        session_log.log_message(messages[0])
-        session_log.log_message(messages[1])
+        initial_messages = resume_session(path, args.exit)
+    if initial_messages is not None:
+        messages = initial_messages
+        ui.CONSOLE.print("[bold cyan]Resumed previous session.[/bold cyan]")
+    else:
+        tool_names = [tool["function"]["name"] for tool in tools]
+        prompt = f"You are {model}, an expert senior software engineer.\n"
+        prompt += "Your goal is to provide accurate, production-ready code and concise technical guidance.\n"
+        prompt += f"Current directory: {os.getcwd()}\n"
+        prompt += f"You can use the following tools: {', '.join(tool_names)}\n"
+        prompt += f"Note: run_shell commands are executed with a timeout of {SHELL_TIMEOUT}s.\n"
+        prompt += "Read AGENTS.md if it exists.\n"
+
+        task_md_exists = os.path.exists("TASK.md")
+        if task_md_exists and args.prompt is None:
+            # No explicit prompt: run TASK.md right away, without interaction.
+            prompt += "Implement TASK.md\n"
+            extra = ""
+        else:
+            if task_md_exists:
+                prompt += "Implement TASK.md\n"
+            extra = args.prompt if args.prompt is not None else _ask_prompt()
+            if extra:
+                prompt += extra + "\n"
+
+        if not is_docker():
+            ui.CONSOLE.print(ui.docker_banner())
+        ui.CONSOLE.print(prompt)
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ]
+        if session_log is not None:
+            session_log.log_message(messages[0])
+            session_log.log_message(messages[1])
     compactor = Compactor(client, model, max_context, session_log=session_log)
     run_agent(
         client,
@@ -967,7 +1055,10 @@ def main() -> None:
     )
 
     # Follow-up prompts continue the same conversation (unless --exit).
-    while not args.exit and (task_md or extra):
+    # The loop is entered when the run was interactive (TASK.md or a prompt
+    # was used) or when a previous session was resumed.
+    interactive = initial_messages is not None or bool(task_md or extra)
+    while not args.exit and interactive:
         try:
             command = input("> ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -993,6 +1084,11 @@ def main() -> None:
             loop_guard=loop_guard,
             compactor=compactor,
         )
+
+    # A clean exit: the session file is removed (an interrupted run -
+    # crash, Ctrl-C, SIGTERM - leaves it behind for the next start).
+    if session_log is not None:
+        session_log.delete()
 
 
 if __name__ == "__main__":

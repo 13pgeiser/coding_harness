@@ -32,3 +32,6 @@ install: release
 
 mrproper:
 	rm -rf $(VENV) build dist coding_harness.spec
+	rm -f .coding_harness_session.jsonl .coverage
+	rm -rf .pytest_cache .ruff_cache
+	find . -type d -name "__pycache__" -exec rm -rf {} +
