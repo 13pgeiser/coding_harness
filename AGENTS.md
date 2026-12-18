@@ -159,6 +159,15 @@ The harness acts as a referee for the model (see `coding_harness/guard.py`):
   its exact arguments (canonical JSON) are hashed. A call identical to one
   in the recent window (`ACTION_WINDOW` = 10 actions) is blocked and the
   model is told to try a different approach.
+- **Near-duplicate command detection**: the same exact-hash check misses
+  loops where the model re-runs a long script with only a one-token tweak
+  (e.g. the same debug heredoc with a bumped constant, over and over). For
+  `run_shell`, the arguments of the recent commands in the window are also
+  compared with `difflib.SequenceMatcher`: a new command that is at least
+  `NEAR_REPEAT_RATIO` (0.85) similar to one of them is blocked as a `repeat`
+  too — but only when both are at least `NEAR_REPEAT_MIN_LENGTH` (200)
+  characters long, so short legitimate variations ("make check" vs
+  "make release") stay free.
 - **State oscillation detection**: for file-modifying tools, the file's
   hash is snapshotted before every call. If the same file flips back to an
   older state (A -> B -> A), the cycle is flagged.

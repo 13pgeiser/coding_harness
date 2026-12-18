@@ -175,6 +175,102 @@ def test_check_ignores_calls_without_name():
     assert g.check("", "{not json") is None
 
 
+# --- LoopGuard: near-duplicate run_shell commands -----------------------------
+
+
+def near_repeat_args(const: str) -> str:
+    """A long run_shell call (like the transcript's debug scripts), with the
+    tweaked constant varied via ``const``."""
+    command = (
+        "cd /proj && python3 - <<'EOF'\n"
+        "src = open('src/card.c').read()\n"
+        f"old = 'do_chv[6] = {const};'\n"
+        "new = 'do_chv[6] = 0x00; // reworked'\n"
+        "assert src.count(old) == 1\n"
+        "open('src/card.c','w').write(src.replace(old, new))\n"
+        "print('ok')\n"
+        "EOF\n"
+        "gcc -O0 src/card.c build/lib.a -o /tmp/bin && /tmp/bin 2>&1"
+    )
+    return json.dumps({"command": command})
+
+
+def test_near_repeat_blocked_for_long_similar_commands():
+    """The transcript pattern: the same long debug script re-run with only the
+    constant tweaked must be blocked even though the arguments differ."""
+    g = make_guard()
+    args_a = near_repeat_args("0x2E")
+    args_b = near_repeat_args("0x2F")
+    assert len(args_a) >= guard.NEAR_REPEAT_MIN_LENGTH
+    assert g.check("run_shell", args_a) is None
+    g.record_result("run_shell", args_a, "ok")
+    action = g.check("run_shell", args_b)
+    assert action is not None
+    assert action.kind == "repeat"
+    assert action.tool_name == "run_shell"
+    assert action.prune is True
+    assert "different approach" in action.message
+
+
+def test_near_repeat_ignores_short_commands():
+    """Short legitimate variations stay free, however different they look."""
+    g = make_guard()
+    g.record_result(
+        "run_shell", json.dumps({"command": "python3 -m pytest a.py"}), "ok"
+    )
+    assert (
+        g.check("run_shell", json.dumps({"command": "python3 -m pytest b.py"})) is None
+    )
+
+
+def test_near_repeat_ignores_distant_long_commands():
+    """Two long commands that share little must not trigger the detector."""
+    g = make_guard()
+    long_a = json.dumps({"command": "cat " + "alpha " * 60 + "src/a.c"})
+    long_b = json.dumps({"command": "cat " + "omega " * 60 + "src/z.h"})
+    assert len(long_a) >= guard.NEAR_REPEAT_MIN_LENGTH
+    assert len(long_b) >= guard.NEAR_REPEAT_MIN_LENGTH
+    g.record_result("run_shell", long_a, "ok")
+    assert g.check("run_shell", long_b) is None
+
+
+def test_near_repeat_only_applies_to_run_shell():
+    g = make_guard()
+    base = "x" * (guard.NEAR_REPEAT_MIN_LENGTH + 50)
+    long_args = json.dumps({"content": base})
+    other = json.dumps({"content": base.replace("x", "y")})
+    assert abs(len(long_args) - len(other)) < 5  # same length, near-duplicates
+    g.record_result("edit_file", long_args, "ok")
+    assert g.check("edit_file", other) is None
+
+
+def test_near_repeat_respects_window():
+    g = make_guard(window=2)
+    args_old = near_repeat_args("0x2E")
+    g.record_result("run_shell", args_old, "ok")
+    g.record_result("run_shell", json.dumps({"command": "unrelated short cmd"}), "ok")
+    g.record_result("run_shell", json.dumps({"command": "another short cmd"}), "ok")
+    # The old near-duplicate has fallen out of the window.
+    assert g.check("run_shell", near_repeat_args("0x2F")) is None
+
+
+def test_near_repeat_not_triggered_by_identical_exact_repeat():
+    """An exactly identical call is caught by the exact detector first."""
+    g = make_guard()
+    args = near_repeat_args("0x2E")
+    g.record_result("run_shell", args, "ok")
+    assert g.check("run_shell", args).kind == "repeat"
+
+
+def test_near_repeat_cleared_by_reset():
+    g = make_guard()
+    args_a = near_repeat_args("0x2E")
+    g.record_result("run_shell", args_a, "ok")
+    g.reset()
+    assert g.check("run_shell", near_repeat_args("0x2F")) is None
+    assert not g._shell_args
+
+
 # --- LoopGuard: state oscillation detection -----------------------------------
 
 
