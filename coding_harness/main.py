@@ -11,6 +11,7 @@ from typing import Any
 import tiktoken
 from openai import OpenAI
 
+from coding_harness import guard as guard_module
 from coding_harness import ui
 from coding_harness.ui import ToolOutput
 
@@ -427,14 +428,14 @@ def execute_tool(name: str, args: dict) -> ToolOutput:
 
 
 # 3. Streaming and tool execution
-def _iter_completion_stream(client, model: str, messages: list):
+def _iter_completion_stream(client, model: str, messages: list, tools_list=None):
     """Open the completion stream, retrying transient failures."""
     for attempt in range(MAX_RETRY + 1):
         try:
             return client.chat.completions.create(
                 model=model,
                 messages=messages,
-                tools=tools,
+                tools=tools_list if tools_list is not None else tools,
                 stream=True,
                 stream_options={"include_usage": True},
             )
@@ -445,7 +446,7 @@ def _iter_completion_stream(client, model: str, messages: list):
 
 
 def _stream_completion(
-    client, model: str, messages: list, deadline: float | None = None
+    client, model: str, messages: list, deadline: float | None = None, tools_list=None
 ):
     """Stream one completion, rendering reasoning and the reply live.
 
@@ -464,7 +465,7 @@ def _stream_completion(
     reasoning_live = ui.LiveUpdate(ui.reasoning_panel)
     content_live: ui.LiveUpdate | None = None
 
-    stream = _iter_completion_stream(client, model, messages)
+    stream = _iter_completion_stream(client, model, messages, tools_list)
     try:
         for chunk in stream:
             if deadline is not None and time.monotonic() > deadline:
@@ -517,14 +518,40 @@ def _stream_completion(
     return content or None, assembled, prompt_tokens
 
 
+def _tool_call_state(name: str, arguments: str) -> dict[str, str | None]:
+    """Snapshot the hashes of files a tool call is about to touch.
+
+    Only file-modifying tools are snapshotted (their arguments name the
+    path); files that cannot be read yield None for that path.
+    """
+    if name not in guard_module.EDIT_TOOLS:
+        return {}
+    try:
+        args = json.loads(arguments)
+        path = args["path"]
+        if not isinstance(path, str):
+            return {}
+    except (json.JSONDecodeError, ValueError, KeyError, TypeError):
+        return {}
+    return {path: guard_module._hash_file_default(path)}
+
+
 def _run_tool_call(
-    tool_call: dict, messages: list, deadline: float | None = None
-) -> None:
+    tool_call: dict,
+    messages: list,
+    deadline: float | None = None,
+    loop_guard: guard_module.LoopGuard | None = None,
+) -> guard_module.LoopAction | None:
     """Execute one assistant tool call and feed the result back into messages.
 
     ``deadline`` is the ``time.monotonic()`` value at which the step is
     cancelled; if it has already passed, the tool is not started at all.
     The elapsed duration of the step is reported back to the model.
+
+    ``loop_guard`` (the referee) checks the call for loops *before*
+    execution: when a loop is detected, the call is blocked and the tool
+    message carries the intervention instead of the tool result. The
+    detected LoopAction is returned (None when the tool ran normally).
     """
     name = tool_call["function"]["name"]
     arguments = tool_call["function"]["arguments"]
@@ -540,7 +567,8 @@ def _run_tool_call(
                 ),
             }
         )
-        return
+        return None
+    action: guard_module.LoopAction | None = None
     try:
         func_args = json.loads(arguments)
     except json.JSONDecodeError:
@@ -548,11 +576,30 @@ def _run_tool_call(
             content=(f"Error: arguments for '{name}' are not valid JSON: {arguments!r}")
         )
     else:
-        with ui.ElapsedSpinner(f"Waiting for {name}"):
-            try:
-                output = execute_tool(name, func_args)
-            except Exception as e:  # noqa: BLE001 - e.g. a tool-internal timeout
-                output = ToolOutput(content=f"Error executing {name}: {e!s}")
+        state = _tool_call_state(name, arguments)
+        action = (
+            loop_guard.check(name, arguments, state) if loop_guard is not None else None
+        )
+        if action is not None:
+            output = ToolOutput(
+                content=(
+                    f"Error: {name} was blocked by the harness because a loop "
+                    f"was detected ({action.kind}).\n{action.message}"
+                ),
+                display=ui.error_panel(
+                    action.message, f"loop detected ({action.kind})"
+                ),
+            )
+        else:
+            with ui.ElapsedSpinner(f"Waiting for {name}"):
+                try:
+                    output = execute_tool(name, func_args)
+                except Exception as e:  # noqa: BLE001 - e.g. a tool-internal timeout
+                    output = ToolOutput(content=f"Error executing {name}: {e!s}")
+            if loop_guard is not None:
+                # The raw tool output (without the step duration) is what
+                # the detectors compare; durations must not mask loops.
+                loop_guard.record_result(name, arguments, output.content, state)
     duration = time.monotonic() - start
     output.content += f"\nStep duration: {duration:.1f}s"
 
@@ -564,6 +611,7 @@ def _run_tool_call(
     messages.append(
         {"role": "tool", "tool_call_id": tool_call["id"], "content": output.content}
     )
+    return action
 
 
 # 4. The agent loop
@@ -573,15 +621,26 @@ def run_agent(
     messages: list,
     max_context: int | None = None,
     step_timeout: float = 1800.0,
+    loop_guard: guard_module.LoopGuard | None = None,
 ) -> None:
     """Run the agent until the model stops calling tools.
 
     ``messages`` is the conversation history (in place); it is extended with
     the assistant and tool messages so it can be reused for follow-ups.
     Any step that takes longer than ``step_timeout`` seconds is cancelled.
+
+    ``loop_guard`` (the referee) watches the tool calls for loops and
+    repetitions; when one is detected, an intervention message is injected,
+    stale tool outputs may be pruned and the file-modifying tools are
+    temporarily disabled to force a reflection.
     """
     step = 0
     context_tokens: int | None = None
+    tools_list = tools
+    if loop_guard is not None and loop_guard.reflection_required():
+        # The reflection lock engaged: the model must reply with text only.
+        tools_list = guard_module.tools_parameter(tools, loop_guard)
+        messages.append({"role": "user", "content": guard_module.loop_tools_note()})
     while True:
         step_start = time.monotonic()
         deadline = step_start + step_timeout
@@ -597,7 +656,7 @@ def run_agent(
         cancelled = False
         try:
             content, tool_calls, prompt_tokens = _stream_completion(
-                client, model, messages, deadline
+                client, model, messages, deadline, tools_list
             )
         except TimeoutError:
             cancelled = True
@@ -615,15 +674,27 @@ def run_agent(
 
             # If the model didn't call a tool, it's finished and replying to the user
             if not tool_calls:
+                if loop_guard is not None and loop_guard.reflection_required():
+                    # The text-only reflection arrived: editing is allowed
+                    # again from the next step on.
+                    loop_guard.clear_reflection()
                 ui.CONSOLE.print("[bold green]Done.[/bold green]")
                 return
 
             # Execute every tool the model requested, until the step deadline
+            actions: list[guard_module.LoopAction] = []
             for tool_call in tool_calls:
                 if time.monotonic() > deadline:
                     cancelled = True
                     break
-                _run_tool_call(tool_call, messages, deadline)
+                action = _run_tool_call(tool_call, messages, deadline, loop_guard)
+                if action is not None:
+                    actions.append(action)
+            if actions and not cancelled:
+                if loop_guard is not None:
+                    for action in actions:
+                        loop_guard.note_intervention(action)
+                _apply_loop_intervention(messages, actions)
             if time.monotonic() > deadline:
                 cancelled = True
 
@@ -646,6 +717,26 @@ def run_agent(
             )
             # The step was cancelled; stop here instead of looping forever.
             return
+
+
+def _apply_loop_intervention(
+    messages: list, actions: list[guard_module.LoopAction]
+) -> None:
+    """Inject one intervention per detected loop into the conversation.
+
+    Additionally, when any detector asks for pruning, stale tool outputs are
+    replaced by placeholders so the model can focus on the original goal.
+    """
+    seen: set[tuple[str, str | None]] = set()
+    prune = False
+    for action in actions:
+        if (action.kind, action.tool_name) in seen:
+            continue
+        seen.add((action.kind, action.tool_name))
+        guard_module.inject_intervention(messages, action)
+        prune = prune or action.prune
+    if prune:
+        guard_module.prune_context(messages)
 
 
 def is_docker() -> bool:
@@ -730,6 +821,7 @@ def main() -> None:
 
     models = client.models.list()
     max_context = None
+    loop_guard = guard_module.LoopGuard()
     if args.model is None:
         if not models.data:
             print(
@@ -780,7 +872,7 @@ def main() -> None:
         },
         {"role": "user", "content": prompt},
     ]
-    run_agent(client, model, messages, max_context, args.step_timeout)
+    run_agent(client, model, messages, max_context, args.step_timeout, loop_guard)
 
     # Follow-up prompts continue the same conversation (unless --exit).
     while not args.exit and (task_md or extra):
@@ -798,7 +890,7 @@ def main() -> None:
             )
             continue
         messages.append({"role": "user", "content": command})
-        run_agent(client, model, messages, max_context)
+        run_agent(client, model, messages, max_context, loop_guard=loop_guard)
 
 
 if __name__ == "__main__":

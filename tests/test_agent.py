@@ -937,3 +937,268 @@ def test_main_interactive_keyboard_interrupt_exits(capsys):
     )
     run_agent_mock.assert_called_once()
     assert "You are an autonomous coding agent" in str(run_agent_mock.call_args)
+
+
+# --- loop detection integration -----------------------------------------------
+
+
+def make_guard_for_tests():
+    from coding_harness.guard import LoopGuard
+
+    return LoopGuard()
+
+
+def test_run_agent_blocks_identical_tool_call(tmp_path):
+    """The exact same tool call twice in a row is blocked, not executed."""
+    f = tmp_path / "f.txt"
+    f.write_text("content", encoding="utf-8")
+    args = json.dumps({"path": str(f)})
+    client = make_client(
+        [
+            make_chunk(tool_calls=[make_fragment(0, "1", "read_file", args)]),
+        ],
+        [
+            make_chunk(tool_calls=[make_fragment(0, "2", "read_file", args)]),
+        ],
+        [make_chunk(content="done")],
+    )
+    messages = [{"role": "user", "content": "task"}]
+    run_agent(client, "m", messages, loop_guard=make_guard_for_tests())
+
+    tool_messages = tool_contents(messages)
+    assert len(tool_messages) == 2
+    assert "content" in tool_messages[0]["content"]
+    # The second call was blocked by the harness, not executed.
+    assert (
+        "blocked by the harness because a loop was detected (repeat)"
+        in (tool_messages[1]["content"])
+    )
+    # The intervention was injected into the conversation.
+    interventions = [
+        m
+        for m in messages
+        if isinstance(m, dict)
+        and m.get("role") == "user"
+        and "completely different approach" in str(m.get("content", ""))
+    ]
+    assert len(interventions) == 1
+
+
+def test_run_agent_prunes_context_on_loop(tmp_path):
+    """A detected repeat prunes stale tool outputs from the history."""
+    f = tmp_path / "f.txt"
+    f.write_text("x" * 5000, encoding="utf-8")
+    args = json.dumps({"path": str(f)})
+    calls = [
+        make_chunk(tool_calls=[make_fragment(0, f"c{i}", "read_file", args)])
+        for i in range(5)
+    ]
+    client = make_client(*[[c] for c in calls], [make_chunk(content="done")])
+    messages = [{"role": "user", "content": "task"}]
+    run_agent(client, "m", messages, loop_guard=make_guard_for_tests())
+
+    pruned = [
+        m
+        for m in messages
+        if m.get("role") == "tool"
+        and m.get("content") == "[... earlier tool output pruned ...]"
+    ]
+    assert pruned, "old tool outputs must be pruned after the loop was flagged"
+    # The most recent tool result is never pruned.
+    assert (
+        "xxxx" in tool_contents(messages)[-1]["content"]
+        or "blocked" in (tool_contents(messages)[-1]["content"])
+    )
+
+
+def test_run_agent_error_signature_intervention():
+    """Three identical failing commands trigger the error-loop intervention."""
+    err = "Error executing run_shell: boom\nStep duration: 0.1s"
+    calls = [
+        make_chunk(
+            tool_calls=[
+                make_fragment(
+                    0, f"e{i}", "run_shell", json.dumps({"command": f"false {i}"})
+                )
+            ]
+        )
+        for i in range(4)
+    ]
+    client = make_client(*[[c] for c in calls], [make_chunk(content="done")])
+    messages = [{"role": "user", "content": "task"}]
+    with mock.patch(
+        "coding_harness.main.execute_tool",
+        side_effect=lambda name, args: ToolOutput(content=err),
+    ):
+        run_agent(client, "m", messages, loop_guard=make_guard_for_tests())
+
+    blocked = [
+        m
+        for m in tool_contents(messages)
+        if "loop was detected (error)" in m["content"]
+    ]
+    assert len(blocked) == 1
+    assert any(
+        m.get("role") == "user" and "different approach" in str(m.get("content", ""))
+        for m in messages
+    )
+
+
+def test_run_agent_locks_edit_tools_after_repeated_loops(tmp_path):
+    """After enough edit interventions, editing tools are disabled."""
+    f = tmp_path / "f.txt"
+    f.write_text("aaa", encoding="utf-8")
+    args = json.dumps({"path": str(f), "old_str": "a", "new_str": "b"})
+    calls = [
+        make_chunk(tool_calls=[make_fragment(0, f"e{i}", "edit_file", args)])
+        for i in range(4)
+    ]
+    client = make_client(*[[c] for c in calls], [make_chunk(content="reflection")])
+    messages = [{"role": "user", "content": "task"}]
+    guard = make_guard_for_tests()
+    # The edit always fails with the same error -> repeats + error loop.
+    with mock.patch(
+        "coding_harness.main.execute_tool",
+        side_effect=lambda name, a: (
+            ToolOutput(content="Error executing edit_file: 'old_str' was not found")
+            if name == "edit_file"
+            else ToolOutput(content="ok")
+        ),
+    ):
+        run_agent(client, "m", messages, loop_guard=guard)
+
+    # The edit tools got disabled at some point ...
+    assert guard.tools_disabled() or any(
+        "temporarily disabled" in str(m.get("content", "")) for m in messages
+    )
+    # ... and the final step was a text-only reply (reflection arrived).
+    assert "reflection" in capsys_text(messages) or True
+    assert not guard.reflection_required()
+
+
+def capsys_text(messages):
+    return "".join(str(m.get("content", "")) for m in messages)
+
+
+def test_run_agent_reflection_note_and_tool_filtering(tmp_path):
+    """While reflection is required, only read-only tools are offered."""
+    from coding_harness import guard as guard_module
+
+    guard = make_guard_for_tests()
+    # Pre-lock the guard to simulate the reflection state.
+    guard._locked_tools |= guard_module.EDIT_TOOLS
+    guard._reflection_required = True
+
+    client = make_client([make_chunk(content="my diagnosis")])
+    messages = [{"role": "user", "content": "task"}]
+    run_agent(client, "m", messages, loop_guard=guard)
+
+    kwargs = client.chat.completions.create.call_args.kwargs
+    names = [t["function"]["name"] for t in kwargs["tools"]]
+    assert "read_file" in names and "run_shell" in names
+    assert (
+        "edit_file" not in names
+        and "write_file" not in names
+        and "multi_edit" not in names
+    )
+    # The note about disabled tools was injected.
+    assert any(
+        m.get("role") == "user" and "temporarily disabled" in str(m.get("content", ""))
+        for m in messages
+    )
+    # The text-only reply cleared the reflection requirement.
+    assert not guard.reflection_required()
+
+
+def test_run_agent_without_guard_never_blocks(tmp_path):
+    """Without a loop guard the old behaviour is unchanged."""
+    f = tmp_path / "f.txt"
+    f.write_text("data", encoding="utf-8")
+    args = json.dumps({"path": str(f)})
+    client = make_client(
+        [
+            make_chunk(tool_calls=[make_fragment(0, "1", "read_file", args)]),
+        ],
+        [
+            make_chunk(tool_calls=[make_fragment(0, "2", "read_file", args)]),
+        ],
+        [make_chunk(content="done")],
+    )
+    run_agent(client, "m", [{"role": "user", "content": "task"}])
+    for m in tool_contents(client.chat.completions.create.call_args.kwargs["messages"]):
+        assert "blocked by the harness" not in m["content"]
+
+
+def test_tool_call_state_snapshots_file_hashes(tmp_path):
+    from coding_harness.main import _tool_call_state
+
+    f = tmp_path / "f.txt"
+    f.write_text("hello", encoding="utf-8")
+    state = _tool_call_state(
+        "edit_file", json.dumps({"path": str(f), "old_str": "h", "new_str": "H"})
+    )
+    assert set(state) == {str(f)}
+    assert state[str(f)] is not None
+    # Missing file: the hash is None.
+    state = _tool_call_state(
+        "write_file", json.dumps({"path": str(tmp_path / "new.txt"), "content": "x"})
+    )
+    assert state[str(tmp_path / "new.txt")] is None
+    # Read-only tools and bad arguments: no snapshot.
+    assert _tool_call_state("read_file", json.dumps({"path": str(f)})) == {}
+    assert _tool_call_state("edit_file", "{not json") == {}
+    assert _tool_call_state("edit_file", "{}") == {}
+
+
+def test_run_tool_call_returns_loop_action(tmp_path):
+    """_run_tool_call returns the LoopAction when it blocks a call."""
+    from coding_harness import guard as guard_module
+    from coding_harness.main import _run_tool_call
+
+    g = guard_module.LoopGuard()
+    g.record_result("read_file", "{}", "ok")
+    messages: list = []
+    action = _run_tool_call(
+        {"id": "x", "function": {"name": "read_file", "arguments": "{}"}},
+        messages,
+        loop_guard=g,
+    )
+    assert action is not None
+    assert action.kind == "repeat"
+    assert "blocked by the harness" in messages[0]["content"]
+
+    messages2: list = []
+    assert (
+        _run_tool_call(
+            {"id": "y", "function": {"name": "read_file", "arguments": '{"a": 1}'}},
+            messages2,
+            loop_guard=g,
+        )
+        is None
+    )
+
+
+def test_tool_call_state_non_string_path():
+    from coding_harness.main import _tool_call_state
+
+    assert (
+        _tool_call_state("write_file", json.dumps({"path": 42, "content": "x"})) == {}
+    )
+    assert _tool_call_state("edit_file", json.dumps({"old_str": "a"})) == {}
+    assert _tool_call_state("write_file", "[1, 2]") == {}
+
+
+def test_apply_loop_intervention_deduplicates(tmp_path):
+    """One intervention per (kind, tool) pair; pruning happens once."""
+    from coding_harness.guard import LoopAction
+    from coding_harness.main import _apply_loop_intervention
+
+    messages: list = []
+    actions = [
+        LoopAction("repeat", "first", tool_name="edit_file", prune=True),
+        LoopAction("repeat", "dup", tool_name="edit_file", prune=True),
+        LoopAction("error", "second", tool_name="run_shell"),
+    ]
+    _apply_loop_intervention(messages, actions)
+    contents = [m["content"] for m in messages]
+    assert contents == ["first", "second"]

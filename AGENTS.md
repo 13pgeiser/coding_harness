@@ -77,6 +77,32 @@ The terminal UI is built with `rich` (see `coding_harness/ui.py`):
   tokens (counted with `tiktoken`, cl100k_base; the tail is kept).
 - The duration of each tool step is reported to the model.
 
+## Loop & repetition detection
+
+The harness acts as a referee for the model (see `coding_harness/guard.py`):
+
+- **Identical action hashing**: before every tool call, the tool name and
+  its exact arguments (canonical JSON) are hashed. A call identical to one
+  in the recent window (`ACTION_WINDOW` = 10 actions) is blocked and the
+  model is told to try a different approach.
+- **State oscillation detection**: for file-modifying tools, the file's
+  hash is snapshotted before every call. If the same file flips back to an
+  older state (A -> B -> A), the cycle is flagged.
+- **Error signature tracking**: tool outputs starting with `Error` are
+  normalized (truncation markers, durations and exit codes removed). The
+  same error output three times in a row (`ERROR_REPEAT_LIMIT`) means the
+  current approach is failing.
+
+When a loop is detected the harness intervenes instead of crashing:
+
+- an intervention message ("Stop and try a completely different approach,
+  or ask the user for help") is injected into the conversation,
+- stale tool outputs are pruned from the context (the newest few are kept),
+- after three interventions on the same tool, the file-modifying tools
+  (`write_file`, `edit_file`, `multi_edit`) are disabled for one step to
+  force a text-only reflection; read-only tools stay available. The
+  reflection ends as soon as the model replies without tool calls.
+
 ## Tests
 
 Unit tests live in `tests/` and use `pytest`. They run with coverage
