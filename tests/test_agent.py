@@ -291,14 +291,48 @@ def test_run_agent_invalid_json_arguments(capsys):
         [make_chunk(content="done")],
     )
 
-    run_agent(client, "m", [{"role": "user", "content": "task"}])
+    messages = [{"role": "user", "content": "task"}]
+    run_agent(client, "m", messages)
 
+    # The invalid arguments are fed back to the model as a tool error.
     tool_msg = tool_contents(
         client.chat.completions.create.call_args.kwargs["messages"]
     )[0]
-    # The invalid arguments are fed back to the model as a tool error.
     assert "not valid JSON" in tool_msg["content"]
     assert tool_msg["tool_call_id"] == ""
+    # The assistant message keeps the history valid for the proxy: the
+    # truncated arguments are replaced by "{}" (an invalid tool_call in
+    # the history makes the proxy reject the next request with 400).
+    assistant_msg = next(m for m in messages if m.get("role") == "assistant")
+    assert assistant_msg["tool_calls"][0]["function"]["arguments"] == "{}"
+    json.loads(assistant_msg["tool_calls"][0]["function"]["arguments"])
+
+
+def test_run_agent_invalid_json_arguments_reaches_next_request(capsys):
+    # The two requests the agent sends must both hold a valid history:
+    # after a truncated tool-call stream the second request still parses.
+    client = make_client(
+        [
+            make_chunk(
+                tool_calls=[make_fragment(0, "c1", "run_shell", '{"command": "ls')]
+            )
+        ],
+        [make_chunk(content="done")],
+    )
+
+    run_agent(client, "m", [{"role": "user", "content": "task"}])
+
+    assert client.chat.completions.create.call_count == 2
+    second = client.chat.completions.create.call_args.kwargs["messages"]
+    assistant_calls = [
+        call
+        for message in second
+        if message.get("role") == "assistant"
+        for call in message.get("tool_calls") or []
+    ]
+    assert assistant_calls
+    for call in assistant_calls:
+        json.loads(call["function"]["arguments"])
 
 
 def test_run_agent_reports_unknown_tool(capsys):
@@ -1582,6 +1616,49 @@ def test_repair_tool_responses_leaves_complete_history():
     before = [dict(m) for m in messages]
     repair_tool_responses(messages)
     assert messages == before
+
+
+def test_repair_tool_call_arguments_replaces_invalid():
+    from coding_harness.main import repair_tool_call_arguments
+
+    calls = [
+        # truncated mid-string arguments (the failing session's step 502)
+        {
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "run_shell", "arguments": '{"command": "ls'},
+        },
+        # valid JSON arguments pass through untouched
+        {
+            "id": "c2",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+        },
+        # empty arguments are not valid JSON either
+        {"id": "c3", "type": "function", "function": {"name": "t", "arguments": ""}},
+    ]
+    repaired = repair_tool_call_arguments(calls)
+
+    assert repaired[0]["function"]["arguments"] == "{}"
+    assert repaired[0]["id"] == "c1"
+    assert repaired[0]["function"]["name"] == "run_shell"
+    assert repaired[1] is calls[1]
+    assert repaired[2]["function"]["arguments"] == "{}"
+    for call in repaired:
+        json.loads(call["function"]["arguments"])
+    # the original calls are not modified
+    assert calls[0]["function"]["arguments"] == '{"command": "ls'
+
+
+def test_repair_tool_call_arguments_tolerates_missing_fields():
+    from coding_harness.main import repair_tool_call_arguments
+
+    repaired = repair_tool_call_arguments(
+        [{"function": {"arguments": None}}, {}, {"function": None}]
+    )
+    assert [c["function"]["arguments"] for c in repaired] == ["{}", "{}", "{}"]
+    assert [c["id"] for c in repaired] == ["", "", ""]
+    assert [c["function"]["name"] for c in repaired] == ["", "", ""]
 
 
 def test_resume_session_without_file(tmp_path):

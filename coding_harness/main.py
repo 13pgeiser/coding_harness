@@ -307,11 +307,16 @@ def run_agent(
         if not cancelled:
             if prompt_tokens is not None:
                 context_tokens = prompt_tokens
+            # Tool calls whose streamed arguments are not valid JSON must
+            # not enter the history as-is: the proxy rejects a history
+            # containing them (HTTP 400) and the run would die. The model
+            # still sees the "arguments are not valid JSON" error as the
+            # tool response of the call, so it can retry with valid ones.
             messages.append(
                 {
                     "role": "assistant",
                     "content": content,
-                    "tool_calls": tool_calls or None,
+                    "tool_calls": repair_tool_call_arguments(tool_calls) or None,
                 }
             )
             if compactor is not None and compactor.session_log is not None:
@@ -486,6 +491,37 @@ def session_path() -> str | None:
     if not os.path.isdir(directory):
         return None
     return path
+
+
+def repair_tool_call_arguments(tool_calls: list) -> list:
+    """Copies of ``tool_calls`` whose arguments are valid JSON.
+
+    A truncated or malformed model stream can end an assistant tool call
+    with incomplete arguments (e.g. ``{"command": "ls``); feeding such a
+    message back makes the proxy reject the whole history with HTTP 400
+    (``tool_calls[0].function.arguments is not JSON``), which no retry
+    can fix. The arguments of an invalid call are therefore replaced by
+    ``{}`` in the conversation history, so the next request is valid;
+    the model still gets the "arguments are not valid JSON" error as
+    the tool response of the call.
+    """
+    repaired = []
+    for call in tool_calls:
+        function = call.get("function") or {}
+        arguments = function.get("arguments") or ""
+        try:
+            json.loads(arguments)
+        except (json.JSONDecodeError, TypeError):
+            repaired.append(
+                {
+                    "id": call.get("id", ""),
+                    "type": call.get("type", "function"),
+                    "function": {"name": function.get("name", ""), "arguments": "{}"},
+                }
+            )
+        else:
+            repaired.append(call)
+    return repaired
 
 
 def repair_tool_responses(messages: list) -> None:
