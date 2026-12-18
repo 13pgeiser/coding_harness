@@ -56,6 +56,12 @@ PRUNE_TAIL_TOKENS = 256
 # Token threshold per message above which it is truncated for the
 # summarization transcript (the middle slice can itself be huge).
 TRANSCRIPT_MESSAGE_TOKENS = 4096
+# Token budget of one summarization call: system prompt + transcript must
+# stay below it, so the checkpoint call never exceeds the model's context
+# window (a huge middle slice is summarized in chunks instead). When no
+# context window is known, a conservative default budget is used.
+TRANSCRIPT_TOKEN_BUDGET = 16384
+DEFAULT_TRANSCRIPT_BUDGET = TRANSCRIPT_TOKEN_BUDGET
 # Placeholder used by guard.prune_context (single source of truth: guard
 # imports it, so guard-pruned outputs are still recognized below).
 PRUNED_PLACEHOLDER = "[... earlier tool output pruned ...]"
@@ -218,68 +224,139 @@ def prune_tool_outputs(messages: list, upto: int) -> int:
 # --- summarization ------------------------------------------------------------------
 
 
+def summarization_budget(max_context: int | None) -> int:
+    """Token budget for one summarization call given the context window.
+
+    A quarter of the window is left for the transcript; the rest is
+    reserved for the generated checkpoint and the request overhead
+    (system prompt, payload wrapper). Without a known window, a
+    conservative default is used, so even a small local model never sees
+    an oversized summarization request.
+    """
+    if not max_context or max_context <= 0:
+        return DEFAULT_TRANSCRIPT_BUDGET
+    # At least a minimal chunk for tiny windows.
+    return max(1024, max_context // 4)
+
+
+def _transcript_line(message: dict) -> str:
+    """One transcript line: the message and its tool calls (truncated).
+
+    Heavy contents and tool-call arguments are truncated (head + tail),
+    so a single message can never blow up the transcript on its own.
+    """
+    role = str(message.get("role", "?"))
+    content = message.get("content")
+    if not isinstance(content, str):
+        content = ""
+    if count_tokens(content) > TRANSCRIPT_MESSAGE_TOKENS:
+        content = truncate_text(content, TRANSCRIPT_MESSAGE_TOKENS, 1024, 1024)
+    line = f"{role.upper()}: {content}"
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        arguments = str(function.get("arguments", ""))
+        if count_tokens(arguments) > TRANSCRIPT_MESSAGE_TOKENS:
+            arguments = truncate_text(arguments, TRANSCRIPT_MESSAGE_TOKENS, 1024, 1024)
+        line += f" [tool_call {function.get('name', '')}({arguments})]"
+    return line
+
+
 def transcript_of(messages: list) -> str:
     """Flat transcript of messages for the summarization prompt.
 
     Heavy messages are truncated (head + tail), so the transcript of the
     middle slice can never exceed the summarization model's context just
-    because the very messages it summarizes are huge.
+    because the very messages it summarizes are huge. A transcript that
+    is still too long *as a whole* is split into per-chunk transcripts by
+    :func:`update_checkpoint` (chunked, rolling summarization).
     """
-    lines = []
-    for message in messages:
-        role = str(message.get("role", "?"))
-        content = message.get("content")
-        if not isinstance(content, str):
-            content = ""
-        if count_tokens(content) > TRANSCRIPT_MESSAGE_TOKENS:
-            content = truncate_text(content, TRANSCRIPT_MESSAGE_TOKENS, 1024, 1024)
-        line = f"{role.upper()}: {content}"
-        for call in message.get("tool_calls") or []:
-            function = call.get("function") or {}
-            arguments = str(function.get("arguments", ""))
-            if count_tokens(arguments) > TRANSCRIPT_MESSAGE_TOKENS:
-                arguments = truncate_text(
-                    arguments, TRANSCRIPT_MESSAGE_TOKENS, 1024, 1024
-                )
-            line += f" [tool_call {function.get('name', '')}({arguments})]"
-        lines.append(line)
-    return "\n".join(lines)
+    return "\n".join(_transcript_line(message) for message in messages)
 
 
-def update_checkpoint(
-    client, model: str, previous_summary: str | None, new_turns: list
+def _checkpoint_call(
+    client, model: str, previous_summary: str | None, transcript: str
 ) -> str | None:
-    """Merge the previous checkpoint with new turns via a stateless call.
-
-    The previous checkpoint (if one exists) is passed along, so repeated
-    compactions produce rolling updates instead of losing old context.
-    Returns the updated checkpoint markdown (empty for an empty reply),
-    or None when the call failed permanently (after the retries): a
-    transient proxy failure must not crash the whole run.
-    """
-    transcript = transcript_of(new_turns)
+    """One stateless checkpoint call (no retries of its own)."""
     user_payload = (
         "### PREVIOUS CHECKPOINT:\n"
         f"{previous_summary or 'None (First compaction)'}\n\n"
         "### NEW CONVERSATION TURNS TO MERGE:\n"
         f"{transcript}"
     )
-    try:
-        response = _retry_request(
-            lambda: client.chat.completions.create(
-                model=model,
-                temperature=0.0,  # deterministic: prevent creative drift
-                messages=[
-                    {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_payload},
-                ],
-            )
-        )
-    except Exception:  # noqa: BLE001 - any request failure is retried
-        return None
+    response = client.chat.completions.create(
+        model=model,
+        temperature=0.0,  # deterministic: prevent creative drift
+        messages=[
+            {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
+            {"role": "user", "content": user_payload},
+        ],
+    )
     message = response.choices[0].message
     content = getattr(message, "content", None)
     return content if isinstance(content, str) else ""
+
+
+def _chunked_transcript(messages: list, budget: int) -> list[str]:
+    """Split the transcript into chunks whose payload fits ``budget`` tokens.
+
+    The messages are cut at message boundaries, so no tool call is split
+    across chunks; a single message too heavy for one chunk (up to
+    ``TRANSCRIPT_MESSAGE_TOKENS``, already truncated) is sent alone.
+    """
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    size = 0
+    for message in messages:
+        line = _transcript_line(message)
+        line_tokens = count_tokens(line)
+        if current and size + line_tokens > budget:
+            chunks.append(current)
+            current = []
+            size = 0
+        current.append(line)
+        size += line_tokens
+    if current:
+        chunks.append(current)
+    return ["\n".join(chunk) for chunk in chunks]
+
+
+def update_checkpoint(
+    client,
+    model: str,
+    previous_summary: str | None,
+    new_turns: list,
+    max_context: int | None = None,
+) -> str | None:
+    """Merge the previous checkpoint with new turns via stateless calls.
+
+    The previous checkpoint (if one exists) is passed along, so repeated
+    compactions produce rolling updates instead of losing old context.
+    A middle slice whose transcript would not fit the model's context
+    window is summarized in chunks: each chunk merges into the checkpoint
+    of the previous one, so no single call ever exceeds the window
+    (``max_context``, the context limit of the model; without it a
+    conservative default budget is used).
+
+    Returns the updated checkpoint markdown (empty for an empty reply),
+    or None when a call failed permanently (after the retries): a
+    transient proxy failure must not crash the whole run.
+    """
+    budget = summarization_budget(max_context)
+    chunks = _chunked_transcript(new_turns, budget) or [""]
+    # The first chunk merges the previous checkpoint (rolling update);
+    # later chunks chain onto the checkpoint of the chunk before them.
+    summary = previous_summary
+    for chunk in chunks:
+        previous = summary  # bind the rolling checkpoint for the lambda
+
+        def _call(chunk: str = chunk, previous: str | None = previous) -> str | None:
+            return _checkpoint_call(client, model, previous, chunk)
+
+        try:
+            summary = _retry_request(_call)
+        except Exception:  # noqa: BLE001 - any request failure is retried
+            return None
+    return summary
 
 
 # --- session log ----------------------------------------------------------------------
@@ -520,10 +597,12 @@ class Compactor:
             return pruned > 0
 
         # Summarize the middle slice (everything before the recent messages,
-        # after the protected head).
+        # after the protected head). The summarization call itself must fit
+        # the model's context window, so a huge slice is summarized in
+        # chunks (rolling updates), never in one oversized request.
         middle = messages[boundary:recent_start]
         summary = update_checkpoint(
-            self.client, self.model, self.previous_summary, middle
+            self.client, self.model, self.previous_summary, middle, self.max_context
         )
         if summary is None or not summary.strip():
             # The summarization failed permanently (None) or came back

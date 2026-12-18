@@ -5,7 +5,7 @@ import os
 from types import SimpleNamespace
 from unittest import mock
 
-from conftest import fake_client
+from conftest import fake_client, fake_completion
 from conftest import make_msg as msg
 from conftest import make_tool_call as tool_call
 
@@ -13,6 +13,7 @@ from coding_harness import compaction
 from coding_harness import retry as retry_module
 from coding_harness.compaction import (
     COMPACTION_SYSTEM_PROMPT,
+    DEFAULT_TRANSCRIPT_BUDGET,
     Compactor,
     SessionLog,
     current_tokens,
@@ -23,6 +24,7 @@ from coding_harness.compaction import (
     prune_tool_outputs,
     replay_messages,
     safe_boundary,
+    summarization_budget,
     summary_hash,
     transcript_of,
     truncate_text,
@@ -645,8 +647,18 @@ def test_compact_rolling_update_passes_previous_checkpoint(tmp_path):
         msg("assistant", "r4"),
     ]
     assert c.compact(messages, 500) is True
-    payload = client.chat.completions.create.call_args.kwargs["messages"][1]["content"]
-    assert "### PREVIOUS CHECKPOINT:\ncheckpoint v1" in payload
+    # Exactly two chunk calls: the first merges the previous checkpoint,
+    # the second (rolling) merges the updated checkpoint of the first.
+    calls = client.chat.completions.create.call_args_list
+    assert len(calls) == 2
+    assert (
+        "### PREVIOUS CHECKPOINT:\ncheckpoint v1"
+        in calls[0].kwargs["messages"][1]["content"]
+    )
+    assert (
+        "### PREVIOUS CHECKPOINT:\ncheckpoint v2"
+        in calls[1].kwargs["messages"][1]["content"]
+    )
 
 
 def test_compact_second_compaction_only_processes_new_events(tmp_path):
@@ -871,3 +883,121 @@ def test_compact_empty_summary_after_pruning_keeps_pruned(tmp_path):
         "compacted into this checkpoint" in str(m["content"]) for m in messages
     )
     c.client.chat.completions.create.assert_called_once()
+
+
+def _response(content="checkpoint"):
+    return fake_completion(content)
+
+
+def test_summarization_budget_defaults_without_window():
+    assert summarization_budget(None) == DEFAULT_TRANSCRIPT_BUDGET
+    assert summarization_budget(0) == DEFAULT_TRANSCRIPT_BUDGET
+
+
+def test_summarization_budget_is_a_quarter_of_the_window():
+    assert summarization_budget(262144) == 65536
+    # Tiny windows still get a minimal chunk size.
+    assert summarization_budget(2048) == 1024
+
+
+def test_update_checkpoint_chunks_oversized_middle_slice():
+    # A transcript that would NOT fit the window is summarized in chunks;
+    # each chunk chains onto the checkpoint of the previous one.
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs["messages"][1]["content"])
+        return _response("checkpoint")
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    # Each heavy message is truncated to ~4096 tokens, so a 2048-token
+    # budget (8192 // 4) sends one chunk per message.
+    messages = [msg("assistant", heavy()) for _ in range(6)]
+    summary = update_checkpoint(client, "m", None, messages, 8192)
+    assert summary == "checkpoint"
+    assert len(calls) == 6
+    # First call carries the "no previous checkpoint" marker...
+    assert "None (First compaction)" in calls[0]
+    # ...the second the rolling checkpoint of the first.
+    assert "### PREVIOUS CHECKPOINT:\ncheckpoint" in calls[1]
+    # Every request fits the window (system + user payload).
+    from coding_harness.tokens import count_tokens
+
+    for call in calls:
+        assert count_tokens(COMPACTION_SYSTEM_PROMPT) + count_tokens(call) <= 8192
+
+
+def test_update_checkpoint_permanent_failure_on_later_chunk(monkeypatch):
+    """A failing later chunk yields None (the whole update is dropped)."""
+    monkeypatch.setattr("coding_harness.retry.RETRY_DELAY", 0)
+    calls = {"n": 0}
+
+    def create(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _response("checkpoint 1")
+        raise RuntimeError("400 boom")  # fails every retry
+
+    client = mock.MagicMock()
+    client.chat.completions.create.side_effect = create
+    messages = [msg("assistant", heavy()) for _ in range(6)]
+    assert update_checkpoint(client, "m", None, messages, 8192) is None
+
+
+def test_update_checkpoint_single_call_when_slice_fits():
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs["messages"][1]["content"])
+        return _response("checkpoint")
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    messages = [msg("user", "hi"), msg("assistant", "hello")]
+    summary = update_checkpoint(client, "m", "old", messages, 262144)
+    assert summary == "checkpoint"
+    assert len(calls) == 1
+    assert "### PREVIOUS CHECKPOINT:\nold" in calls[0]
+
+
+def test_compact_chunked_summarization_survives_oversized_slice(tmp_path):
+    # The failing session: pruning alone is not enough and the whole
+    # middle slice does not fit the context window. Chunked, rolling
+    # summarization must still produce a checkpoint and compact.
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs["messages"][1]["content"])
+        return _response("## Primary Goal\nbig session")
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    c = Compactor(
+        client,
+        "m",
+        500,
+        min_remaining=5,
+        keep_recent=2,
+        session_log=SessionLog(str(tmp_path / "log.jsonl")),
+    )
+    # Heavy middle messages + a protected head + recent messages. The
+    # whole middle slice (~50k tokens) cannot fit in one request.
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", heavy()),
+        msg("user", heavy("u")),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+    ]
+    assert c.compact(messages, 1024) is True
+    assert len(calls) >= 2  # chunked, not one oversized request
+    assert messages[2]["role"] == "user"  # middle replaced by the checkpoint
+    assert "Primary Goal" in str(messages[2]["content"])  # summary kept
+    assert messages[-1]["role"] == "assistant"  # recent messages kept
+    # The checkpoint is persisted for the next compaction.
+    assert c.previous_summary == "## Primary Goal\nbig session"
