@@ -6,3 +6,4 @@ coding_harness.spec
 .coverage
 .pytest_cache
 .ruff_cache
+.coding_harness_session.jsonl

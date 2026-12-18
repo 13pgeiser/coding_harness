@@ -107,6 +107,11 @@ def message_panel(content: str, title: str = "model") -> Panel:
     )
 
 
+def compaction_panel(content: str, title: str = "context compaction") -> Panel:
+    """Cyan box around a compaction checkpoint summary."""
+    return Panel(Text(content), title=title, border_style="cyan", title_align="left")
+
+
 def docker_banner() -> Panel:
     """Red banner shown when the agent is not running inside a container."""
     return Panel(

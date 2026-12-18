@@ -139,6 +139,97 @@ def test_run_agent_shows_context_usage(capsys):
     assert "Step 2 | context 1,000 / 20,000 (5.0%)" in out
 
 
+def test_run_agent_shows_estimated_context_on_first_step(capsys):
+    """Without a proxy value the local estimate feeds the counter."""
+    client = make_client([make_chunk(content="done")])
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+    ]
+    from coding_harness.compaction import estimate_tokens
+
+    estimate = estimate_tokens(messages)
+    run_agent(client, "m", messages, max_context=20000)
+    out = capsys.readouterr().out
+    assert f"Step 1 | context {estimate:,} / 20,000" in out
+
+
+def test_run_agent_context_counter_survives_compaction(capsys, tmp_path):
+    """After a compaction the counter is re-estimated, not blanked."""
+    from coding_harness.compaction import Compactor, SessionLog
+
+    # A history with an old, heavy middle slice: the compactor prunes the
+    # tool output, summarizes the middle and re-estimates the context.
+    heavy = "x" * 8000
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "x" * 200},
+        {"role": "assistant", "content": "y" * 200},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": heavy},
+        {"role": "user", "content": "r1"},
+        {"role": "assistant", "content": "r2"},
+    ]
+    # The first stream call returns a tool call (so a second step runs),
+    # the second returns plain text. The stateless compaction call
+    # (stream=False) gets a completion object with the checkpoint.
+    streams = iter(
+        [
+            [make_chunk(tool_calls=[make_fragment(0, "c1", "read_file", "{}")])],
+            [make_chunk(content="done")],
+        ]
+    )
+    client = mock.MagicMock()
+
+    def create(**kwargs):
+        if kwargs.get("stream"):
+            return next(streams)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="## Primary Goal\ncheckpoint")
+                )
+            ]
+        )
+
+    client.chat.completions.create.side_effect = create
+    log = SessionLog(str(tmp_path / "session.jsonl"))
+    compactor = Compactor(client, "m", 500, min_remaining=5, session_log=log)
+    with tempfile.TemporaryDirectory() as d:
+        old = os.getcwd()
+        os.chdir(d)
+        try:
+            run_agent(client, "m", messages, max_context=500, compactor=compactor)
+        finally:
+            os.chdir(old)
+    import re
+
+    out = capsys.readouterr().out
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    # The compaction box shows the kept system prompt and goal on top.
+    assert "context compaction" in plain
+    first_box = plain.split("context compaction")[1]
+    assert "sys" in first_box
+    assert "task" in first_box
+    # Step 1 shows the local estimate right away (no proxy value yet).
+    assert re.search(r"Step 1 \| context [\d,]+ / 500", plain)
+    # Step 2 shows a re-estimated context (not blanked after the reset).
+    match = re.search(r"Step 2 \| context ([\d,]+) / 500", plain)
+    assert match is not None
+    assert int(match.group(1).replace(",", "")) > 0
+
+
 def test_run_agent_executes_tool_and_feeds_result_back(tmp_path, capsys):
     f = tmp_path / "f.txt"
     f.write_text("hello world", encoding="utf-8")
@@ -764,9 +855,9 @@ def _run_main_real(argv, models=None):
     client.models.list.return_value = mock.MagicMock(data=models or [])
     with (
         mock.patch.object(sys, "argv", ["coding_harness"] + argv),
-        mock.patch("os.getcwd", return_value="/nonexistent-harness-test-dir"),
         mock.patch("coding_harness.main.OpenAI", return_value=client),
         mock.patch("coding_harness.main.run_agent"),
+        mock.patch("coding_harness.main.session_path", return_value=None),
     ):
         main()
     return client
@@ -1178,6 +1269,31 @@ def test_run_tool_call_returns_loop_action(tmp_path):
     )
 
 
+def test_run_tool_call_logs_tool_message(tmp_path):
+    """Successful tool calls are logged to the session file."""
+    from coding_harness.compaction import SessionLog
+    from coding_harness.main import _run_tool_call
+
+    log = SessionLog(str(tmp_path / "session.jsonl"))
+    messages: list = []
+    action = _run_tool_call(
+        {
+            "id": "z",
+            "function": {
+                "name": "read_file",
+                "arguments": json.dumps({"path": "nonexistent-file.txt"}),
+            },
+        },
+        messages,
+        session_log=log,
+    )
+    assert action is None
+    assert messages[-1]["role"] == "tool"
+    events = log.events()
+    assert [e["type"] for e in events] == ["message"]
+    assert events[0]["role"] == "tool"
+
+
 def test_tool_call_state_non_string_path():
     from coding_harness.main import _tool_call_state
 
@@ -1202,3 +1318,151 @@ def test_apply_loop_intervention_deduplicates(tmp_path):
     _apply_loop_intervention(messages, actions)
     contents = [m["content"] for m in messages]
     assert contents == ["first", "second"]
+
+
+# --- session log & compaction wiring ------------------------------------------
+
+
+def test_session_path_returns_cwd_file(monkeypatch, tmp_path):
+    from coding_harness.main import SESSION_FILE, session_path
+
+    monkeypatch.chdir(tmp_path)
+    assert session_path() == os.path.join(str(tmp_path), SESSION_FILE)
+
+
+def test_session_path_none_for_unusable_directory(monkeypatch):
+    from coding_harness.main import session_path
+
+    # A path whose parent does not exist (and is not a directory).
+    monkeypatch.setattr("os.getcwd", lambda: "/nonexistent-dir-for-harness-test/x")
+    assert session_path() is None
+
+
+def test_main_max_context_caps_model_value(capsys, tmp_path):
+    """--max-context is combined with the model limit as a minimum."""
+    models = [SimpleNamespace(id="my-model", max_model_len=222)]
+    _, run_agent_mock = _run_main(
+        ["--model", "my-model", "--prompt", "p", "--max-context", "100"],
+        models=models,
+        tmp_path=tmp_path,
+    )
+    assert run_agent_mock.call_args.args[3] == 100
+
+
+def test_main_max_context_without_model_limit(capsys, tmp_path):
+    """--max-context alone sets the limit when the model has none."""
+    _, run_agent_mock = _run_main(
+        ["--model", "ghost", "--prompt", "p", "--max-context", "5000"],
+        models=[],
+        tmp_path=tmp_path,
+    )
+    assert run_agent_mock.call_args.args[3] == 5000
+
+
+def test_main_creates_session_log(tmp_path):
+    from coding_harness.main import SESSION_FILE
+
+    _run_main(
+        ["--model", "m", "--prompt", "p"],
+        models=[SimpleNamespace(id="m")],
+        tmp_path=tmp_path,
+    )
+    path = os.path.join(str(tmp_path), SESSION_FILE)
+    assert os.path.isfile(path)
+
+
+def test_main_session_log_failure_is_tolerated(tmp_path):
+    """A failing session log must never break a run."""
+    _run_main(
+        ["--model", "m", "--prompt", "p"],
+        models=[SimpleNamespace(id="m")],
+        tmp_path=tmp_path,
+    )
+    # Patch SessionLog to fail: main() must still work.
+    with mock.patch("coding_harness.main.SessionLog", side_effect=OSError("read-only")):
+        _, run_agent_mock = _run_main(
+            ["--model", "m", "--prompt", "p"],
+            models=[SimpleNamespace(id="m")],
+            tmp_path=tempfile.mkdtemp(),
+        )
+    run_agent_mock.assert_called_once()
+
+
+def test_run_agent_logs_assistant_message_via_compactor(tmp_path):
+    """Assistant messages are logged through the compactor's session log."""
+    from coding_harness.compaction import Compactor, SessionLog
+
+    client = make_client([make_chunk(content="all done")])
+    log = SessionLog(str(tmp_path / "session.jsonl"))
+    compactor = Compactor(client, "m", None, session_log=log)
+    messages = [{"role": "user", "content": "task"}]
+    run_agent(client, "m", messages, compactor=compactor)
+    events = log.events()
+    assert any(e["type"] == "message" and e["role"] == "assistant" for e in events)
+
+
+def test_run_agent_compacts_and_resets_guard(tmp_path):
+    """Compaction during a run clears the loop-detection windows."""
+    from coding_harness.compaction import Compactor
+    from coding_harness.guard import LoopGuard
+
+    client = make_client([make_chunk(content="done")])
+    compactor = Compactor(client, "m", 100, min_remaining=5)
+    compactor.compact = mock.Mock(return_value=True)
+    guard = LoopGuard()
+    # A recorded action in the window: it must be cleared by the reset.
+    guard.record_result("read_file", "{}", "output")
+    assert len(guard._actions) == 1
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+    ]
+    run_agent(client, "m", messages, compactor=compactor, loop_guard=guard)
+    compactor.compact.assert_called()
+    # The guard was reset by the compaction: the window is empty again.
+    assert len(guard._actions) == 0
+
+
+def test_run_tool_call_logs_timeout_message(tmp_path):
+    """A timed-out tool call is logged to the session file."""
+    import time
+
+    from coding_harness.compaction import SessionLog
+    from coding_harness.main import _run_tool_call
+
+    log = SessionLog(str(tmp_path / "session.jsonl"))
+    tool_call = {
+        "id": "c1",
+        "type": "function",
+        "function": {"name": "read_file", "arguments": '{"path": "x"}'},
+    }
+    messages: list = []
+    # A deadline in the past: the call is not executed.
+    result = _run_tool_call(
+        tool_call, messages, deadline=time.monotonic() - 1, session_log=log
+    )
+    assert result is None
+    assert messages[-1]["content"].startswith("Error: read_file was not executed")
+    assert [e["type"] for e in log.events()] == ["message"]
+
+
+def test_show_summary_prints_panel(capsys):
+    from coding_harness.main import _show_summary
+
+    _show_summary("## Primary Goal\nfix it")
+    out = capsys.readouterr().out
+    assert "context compaction" in out
+    assert "fix it" in out
+
+
+def test_ui_compaction_panel():
+    from rich.console import Console
+
+    from coding_harness.ui import compaction_panel
+
+    panel = compaction_panel("checkpoint")
+    assert panel.border_style == "cyan"
+    console = Console()
+    with console.capture() as capture:
+        console.print(panel)
+    assert "checkpoint" in capture.get()

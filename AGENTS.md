@@ -58,6 +58,51 @@ The terminal UI is built with `rich` (see `coding_harness/ui.py`):
   over the model's maximum context (`max_model_len` from the proxy).
 - Tool output display is capped at `MAX_TOOL_LINES` (50) lines; hidden lines
   are reported. Set `MAX_TOOL_LINES = 0` to display everything.
+- When context compaction triggers, the cyan "context compaction" box shows
+  the kept head (system prompt and initial user goal) on top, followed by
+  the complete checkpoint summary (see `coding_harness/compaction.py`).
+
+## Client-side context compaction
+
+Before every model request the conversation history is measured against
+the token budget (`coding_harness/compaction.py`):
+
+- **Measurement**: the proxy's `prompt_tokens` of the previous response is
+  preferred; when unavailable (first request, or right after a compaction
+  which resets it), the history is estimated with `tiktoken` (cl100k_base).
+  The same value feeds the `Step N | context X / Y (Z%)` counter in the
+  step title, so it is never blank. The effective limit is
+  `min(--max-context, max_model_len)`; `--max-context` mainly helps to
+  test the algorithm with small local models.
+- **Trigger**: compaction starts when either condition holds: the
+  remaining margin drops below `MIN_REMAINING_TOKENS` (24000), or the
+  current context exceeds 80% of the context window (`COMPACT_RATIO`).
+  The threshold is intentionally high to avoid frequent KV-cache
+  invalidation on local engines (replacing messages at the start of the
+  conversation causes a one-time latency spike on the next turn).
+- **Protected context**: the system prompt, the initial user goal and the
+  most recent `KEEP_RECENT_MESSAGES` (4) messages are never compacted.
+  The recent-slice boundary is extended backwards so an assistant
+  `tool_calls` message is never split from its `tool` responses (local
+  inference servers such as llama.cpp reject orphaned tool messages).
+- **Prune first**: heavy tool outputs (> `HEAVY_TOOL_TOKENS` = 1024) in
+  the older messages are truncated (head + tail kept) before any LLM
+  summarization is spent.
+- **Summarize**: if the history is still too large, the middle slice of
+  older turns is sent to the local model in a separate, stateless
+  completion call (`temperature=0.0`) using `COMPACTION_SYSTEM_PROMPT`
+  and merged with the previous checkpoint (rolling updates), producing a
+  structured markdown checkpoint. The history becomes
+  `[system_prompt, initial_goal, summary_message, *recent_messages]`.
+- **Session log**: every conversation message is appended to
+  `.coding_harness_session.jsonl` in the working directory (atomic
+  writes, JSON lines tagged by `type`). Each compaction is logged with
+  the hash of its summary, the token counts and the number of events it
+  processed; only the events since the last compaction (or the session
+  start) are processed for the next one.
+- When compaction triggers, the loop-detection action window in
+  `guard.py` is cleared: the model continues from the checkpoint, so the
+  harness restarts "fresh".
 
 ## Robustness
 
@@ -135,6 +180,9 @@ Command line parameters (via `make run` / `python -m coding_harness`):
   the loop. Ctrl-D / Ctrl-C also exit.
 - `--step-timeout`: Cancel any agent step that takes longer than this many
   seconds. Default: `1800`.
+- `--max-context`: Maximum context window in tokens for client-side
+  compaction. The effective limit is `min(given value, max_model_len)`;
+  helps testing the compaction algorithm with small local models.
 
 Example:
 

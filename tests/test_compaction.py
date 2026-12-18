@@ -1,0 +1,742 @@
+"""Tests for the client-side context compaction in coding_harness.compaction."""
+
+import json
+import os
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+
+from coding_harness import compaction
+from coding_harness.compaction import (
+    COMPACTION_SYSTEM_PROMPT,
+    Compactor,
+    SessionLog,
+    current_tokens,
+    estimate_tokens,
+    maybe_compact,
+    message_tokens,
+    needs_compaction,
+    prune_tool_outputs,
+    safe_boundary,
+    summary_hash,
+    transcript_of,
+    truncate_text,
+    update_checkpoint,
+)
+
+# --- helpers ------------------------------------------------------------------
+
+
+def msg(role, content=None, tool_calls=None, tool_call_id=None):
+    m = {"role": role, "content": content}
+    if tool_calls is not None:
+        m["tool_calls"] = tool_calls
+    if tool_call_id is not None:
+        m["tool_call_id"] = tool_call_id
+    return m
+
+
+def tool_call(cid="c1", name="read_file", arguments="{}"):
+    return {
+        "id": cid,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def heavy(text="x", n=40000):
+    """A tool output far above HEAVY_TOOL_TOKENS (1024)."""
+    return text * n
+
+
+def fake_completion(content="checkpoint"):
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+    )
+
+
+def fake_client(content="checkpoint"):
+    client = mock.MagicMock()
+    client.chat.completions.create.return_value = fake_completion(content)
+    return client
+
+
+# --- token measurement ---------------------------------------------------------
+
+
+def test_message_tokens_counts_content_and_tool_calls():
+    m = msg("assistant", "hello", tool_calls=[tool_call(arguments='{"path": "f"}')])
+    assert message_tokens(m) > 0
+    plain = msg("user", "hello")
+    assert message_tokens(m) > message_tokens(plain)
+
+
+def test_message_tokens_handles_missing_content_and_tool_calls():
+    assert message_tokens({"role": "user"}) >= 4
+    m = msg("assistant", None, tool_calls=[{"function": {}}])
+    assert isinstance(message_tokens(m), int)
+
+
+def test_estimate_tokens_sums_messages():
+    messages = [msg("user", "a" * 100), msg("assistant", "b" * 100)]
+    assert estimate_tokens(messages) == sum(message_tokens(m) for m in messages)
+
+
+def test_current_tokens_prefers_proxy_value():
+    messages = [msg("user", "a" * 100)]
+    assert current_tokens(messages, 1234) == 1234
+    assert current_tokens(messages, None) == estimate_tokens(messages)
+
+
+# --- needs_compaction -----------------------------------------------------------
+
+
+def test_needs_compaction_margin_condition():
+    """remaining margin < 24000 triggers compaction, even below 80%."""
+    # margin = 23999 < 24000: compact.
+    assert needs_compaction(76001, 100000) is True
+    # margin = 24000 exactly: not below the threshold.
+    assert needs_compaction(76000, 100000) is False
+    # A tiny margin always triggers, far below the 80% ratio.
+    assert needs_compaction(99999, 100000) is True
+    # Custom margin.
+    assert needs_compaction(90, 100, min_remaining=24000) is True
+    assert needs_compaction(10, 100, min_remaining=5) is False
+    assert needs_compaction(50, 100, min_remaining=5) is False
+
+
+def test_needs_compaction_ratio_condition():
+    """current context > 0.8 * max_context triggers compaction."""
+    # 80.001% > 80%: compact (margin is 19999 < 24000 anyway).
+    assert needs_compaction(80001, 100000) is True
+    # Strictly above the 80% line, with a margin large enough that only
+    # the ratio condition can trigger.
+    assert needs_compaction(81, 100, min_remaining=10) is True
+    assert needs_compaction(80, 100, min_remaining=10) is False  # exactly 80%: no
+
+
+def test_needs_compaction_neither_condition():
+    """Below both thresholds: no compaction."""
+    assert needs_compaction(60, 100, min_remaining=10) is False
+    assert needs_compaction(50000, 100000) is False  # 50% and margin 50000
+
+
+def test_needs_compaction_without_context_is_false():
+    assert needs_compaction(10**9, None) is False
+    assert needs_compaction(10**9, 0) is False
+    assert needs_compaction(10**9, -5) is False
+
+
+# --- safe_boundary ----------------------------------------------------------------
+
+
+def test_safe_boundary_leaves_non_tool_boundary_alone():
+    messages = [msg("user", "a"), msg("assistant", "b")]
+    assert safe_boundary(messages, 1) == 1
+    assert safe_boundary(messages, 0) == 0
+
+
+def test_safe_boundary_extends_over_single_tool_response():
+    messages = [
+        msg("user", "a"),
+        msg("assistant", None, tool_calls=[tool_call()]),
+        msg("tool", "result", tool_call_id="c1"),
+    ]
+    # Boundary 2 would orphan the tool message: include its assistant.
+    assert safe_boundary(messages, 2) == 1
+
+
+def test_safe_boundary_extends_over_multi_tool_group():
+    messages = [
+        msg("user", "a"),
+        msg("assistant", None, tool_calls=[tool_call("c1"), tool_call("c2")]),
+        msg("tool", "r1", tool_call_id="c1"),
+        msg("tool", "r2", tool_call_id="c2"),
+    ]
+    # Boundary 3 (second tool response): extend back to the assistant.
+    assert safe_boundary(messages, 3) == 1
+    # Boundary 2 (first tool response): also extend to the assistant —
+    # the whole call group must stay together.
+    assert safe_boundary(messages, 2) == 1
+
+
+def test_safe_boundary_stops_at_previous_tool_response():
+    """A complete earlier group means the split before is fine."""
+    messages = [
+        msg("user", "a"),
+        msg("assistant", None, tool_calls=[tool_call("c1")]),
+        msg("tool", "r1", tool_call_id="c1"),
+        msg("assistant", "text"),
+        msg("assistant", None, tool_calls=[tool_call("c2")]),
+        msg("tool", "r2", tool_call_id="c2"),
+    ]
+    # Boundary 5 (tool r2) extends to assistant 4; message 3 is a plain
+    # assistant message, so the group of 4 is complete there: stop.
+    assert safe_boundary(messages, 5) == 4
+
+
+def test_safe_boundary_handles_orphaned_tool_message():
+    messages = [msg("user", "a"), msg("tool", "orphan", tool_call_id="c1")]
+    # No assistant message before the tool response: stop at 0.
+    assert safe_boundary(messages, 1) == 0
+
+
+def test_safe_boundary_clamps_negative():
+    messages = [msg("user", "a")]
+    assert safe_boundary(messages, -3) == 0
+    # Out of range boundaries are clamped, never raise.
+    assert safe_boundary(messages, 5) == 0
+
+
+# --- truncate_text / prune_tool_outputs ------------------------------------------
+
+
+def test_truncate_text_short_unchanged():
+    assert truncate_text("short text", 100, 10, 10) == "short text"
+
+
+def test_truncate_text_keeps_head_and_tail():
+    text = "a" * 4000
+    result = truncate_text(text, 100, 40, 40)
+    assert "tokens pruned" in result
+    assert result.startswith("a" * 100)
+    assert result.endswith("a" * 100)
+
+
+def test_truncate_text_zero_max_is_noop():
+    text = "a" * 4000
+    assert truncate_text(text, 0, 40, 40) == text
+
+
+def test_truncate_text_char_fallback(monkeypatch):
+    monkeypatch.setattr(
+        compaction,
+        "get_encoder",
+        lambda: None,
+    )
+    monkeypatch.setattr(compaction, "count_tokens", lambda text: max(1, len(text) // 4))
+    text = "b" * 4000
+    result = truncate_text(text, 100, 10, 10)
+    assert "characters pruned" in result
+    assert result.startswith("b" * 40)
+    assert result.endswith("b" * 40)
+    # Short text (below the char budget) is left alone.
+    short = "b" * 10
+    assert truncate_text(short, 100, 10, 10) == short
+
+
+def test_prune_tool_outputs_truncates_heavy_only():
+    messages = [
+        msg("tool", heavy(), tool_call_id="c1"),
+        msg("tool", "tiny output", tool_call_id="c2"),
+        msg("assistant", "not a tool message"),
+    ]
+    pruned = prune_tool_outputs(messages, len(messages))
+    assert pruned == 1
+    assert "tokens pruned" in messages[0]["content"]
+    assert messages[1]["content"] == "tiny output"
+
+
+def test_prune_tool_outputs_skips_already_pruned():
+    messages = [
+        msg("tool", "[... 500 tokens pruned ...]\nhead\ntail", tool_call_id="c1"),
+        msg(
+            "tool",
+            compaction.PRUNED_PLACEHOLDER,
+            tool_call_id="c2",
+        ),
+        msg("tool", None, tool_call_id="c3"),
+    ]
+    assert prune_tool_outputs(messages, 3) == 0
+
+
+def test_prune_tool_outputs_respects_upto():
+    messages = [msg("tool", heavy(), tool_call_id="c1")]
+    assert prune_tool_outputs(messages, 0) == 0
+    assert messages[0]["content"] == heavy()
+
+
+# --- transcript_of ------------------------------------------------------------------
+
+
+def test_transcript_of_includes_tool_calls():
+    messages = [
+        msg("user", "do the thing"),
+        msg(
+            "assistant", None, tool_calls=[tool_call(name="run_shell", arguments="{}")]
+        ),
+        msg("tool", "output"),
+    ]
+    transcript = transcript_of(messages)
+    assert "USER: do the thing" in transcript
+    assert "ASSISTANT:  [tool_call run_shell({})]" in transcript
+    assert "TOOL: output" in transcript
+
+
+def test_transcript_of_handles_non_string_content():
+    assert transcript_of([{"role": "user"}]) == "USER: "
+
+
+# --- update_checkpoint ----------------------------------------------------------------
+
+
+def test_update_checkpoint_sends_deterministic_request():
+    client = fake_client("## Primary Goal\nfix the bug")
+    turns = [msg("user", "goal"), msg("assistant", "working on it")]
+    result = update_checkpoint(client, "m", "previous checkpoint", turns)
+    assert result == "## Primary Goal\nfix the bug"
+    kwargs = client.chat.completions.create.call_args.kwargs
+    assert kwargs["model"] == "m"
+    assert kwargs["temperature"] == 0.0
+    messages = kwargs["messages"]
+    assert messages[0] == {"role": "system", "content": COMPACTION_SYSTEM_PROMPT}
+    assert "### PREVIOUS CHECKPOINT:\nprevious checkpoint" in messages[1]["content"]
+    assert "USER: goal" in messages[1]["content"]
+
+
+def test_update_checkpoint_first_compaction_marker():
+    client = fake_client()
+    update_checkpoint(client, "m", None, [])
+    payload = client.chat.completions.create.call_args.kwargs["messages"][1]["content"]
+    assert "None (First compaction)" in payload
+
+
+def test_update_checkpoint_empty_content_becomes_empty_string():
+    client = mock.MagicMock()
+    client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=None))]
+    )
+    assert update_checkpoint(client, "m", None, []) == ""
+
+
+# --- SessionLog --------------------------------------------------------------------------
+
+
+def test_session_log_appends_typed_jsonl(tmp_path):
+    path = str(tmp_path / "session.jsonl")
+    log = SessionLog(path)
+    log.log_message(msg("user", "hello"))
+    log.append({"type": "compaction", "summary": "s"})
+    with open(path, encoding="utf-8") as f:
+        lines = [json.loads(line) for line in f]
+    assert [line["type"] for line in lines] == ["message", "compaction"]
+    assert lines[0]["role"] == "user"
+    assert "ts" in lines[0]
+    assert log.events() == lines
+
+
+def test_session_log_events_since(tmp_path):
+    log = SessionLog(str(tmp_path / "s.jsonl"))
+    log.log_message(msg("user", "a"))  # 0
+    log.append({"type": "compaction"})  # 1
+    log.log_message(msg("user", "b"))  # 2
+    assert len(log.events_since(-1)) == 3
+    assert len(log.events_since(1)) == 1
+    assert log.events_since(2) == []
+
+
+# --- Compactor: budget ---------------------------------------------------------------
+
+
+def make_compactor(tmp_path, max_context=100, **kwargs):
+    log = SessionLog(str(tmp_path / "session.jsonl"))
+    return Compactor(fake_client(), "m", max_context, session_log=log, **kwargs)
+
+
+def test_compactor_tokens_prefers_proxy(tmp_path):
+    c = make_compactor(tmp_path)
+    assert c.tokens([msg("user", "x")], 555) == 555
+    assert c.tokens([msg("user", "x")], None) == estimate_tokens([msg("user", "x")])
+
+
+def test_compactor_should_compact(tmp_path):
+    c = make_compactor(tmp_path, max_context=100)
+    assert c.should_compact(90) is True
+    # Below 80% but still more than min_remaining (24000) away: compact.
+    assert c.should_compact(10) is True
+    c2 = make_compactor(tmp_path, max_context=100, min_remaining=5)
+    assert c2.should_compact(10) is False
+    assert c2.should_compact(90) is True
+    assert c2.should_compact(None) is False
+
+
+def test_compactor_without_max_context_never_compacts(tmp_path):
+    c = make_compactor(tmp_path, max_context=None)
+    messages = [msg("system", "sys"), msg("user", "goal")]
+    assert c.compact(messages, 10**9) is False
+
+
+def test_compactor_pending_events(tmp_path):
+    c = make_compactor(tmp_path)
+    c.session_log.log_message(msg("user", "a"))
+    c.session_log.log_message(msg("assistant", "b"))
+    assert len(c.pending_events()) == 2
+    # Without a session log: no events.
+    c2 = Compactor(fake_client(), "m", 100)
+    assert c2.pending_events() == []
+
+
+# --- Compactor: compaction ----------------------------------------------------------------
+
+
+def test_compact_no_op_below_threshold(tmp_path):
+    c = make_compactor(tmp_path, max_context=100000)
+    messages = [msg("system", "sys"), msg("user", "goal")]
+    assert c.compact(messages, 10) is False
+
+
+def test_compact_prunes_heavy_tool_outputs_first(tmp_path):
+    """No LLM call is needed when pruning the old tool outputs suffices."""
+    c = make_compactor(tmp_path, max_context=100000)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", None, tool_calls=[tool_call()]),
+        msg("tool", heavy(), tool_call_id="c1"),
+        msg("assistant", "a"),
+        msg("user", "b"),
+        msg("assistant", "c"),
+        msg("user", "d"),
+    ]
+    # The proxy says we are over budget, but after pruning we fit.
+    assert c.compact(messages, 90000) is True
+    assert "tokens pruned" in messages[3]["content"]
+    # No summarization happened.
+    c.client.chat.completions.create.assert_not_called()
+    # The prune was logged.
+    prunes = [e for e in c.session_log.events() if e["type"] == "prune"]
+    assert len(prunes) == 1
+
+
+def test_compact_prune_alone_when_still_over_budget_but_nothing_left(tmp_path):
+    """The history is all critical context: only pruning happened."""
+    c = make_compactor(tmp_path, max_context=100, min_remaining=5)
+    messages = [
+        msg("system", "sys"),
+        msg("user", heavy()),
+    ]
+    # Over budget, but nothing beyond the protected head may be removed.
+    assert c.compact(messages, 500) is False
+    c.client.chat.completions.create.assert_not_called()
+
+
+def test_compact_prune_sufficient_without_summarization(tmp_path):
+    """Pruning old tool outputs can bring the history back into budget."""
+    c = make_compactor(tmp_path, max_context=100000)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", None, tool_calls=[tool_call()]),
+        msg("tool", heavy(), tool_call_id="c1"),
+        msg("assistant", "a"),
+        msg("user", "b"),
+        msg("assistant", "c"),
+        msg("user", "d"),
+    ]
+    assert c.compact(messages, 90000) is True
+    assert "tokens pruned" in messages[3]["content"]
+    c.client.chat.completions.create.assert_not_called()
+    prunes = [e for e in c.session_log.events() if e["type"] == "prune"]
+    assert len(prunes) == 1
+
+
+def test_compact_summarizes_and_replaces_history(tmp_path):
+    client = fake_client("## Primary Goal\ncheckpoint one")
+    c = Compactor(
+        client,
+        "m",
+        100,
+        min_remaining=5,
+        session_log=SessionLog(str(tmp_path / "s.jsonl")),
+    )
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", heavy()),
+        msg("assistant", heavy("y")),
+        msg("user", "recent 1"),
+        msg("assistant", "recent 2"),
+        msg("user", "recent 3"),
+        msg("assistant", "recent 4"),
+    ]
+    c.session_log.log_message(messages[0])
+    c.session_log.log_message(messages[1])
+    shown = []
+    assert c.compact(messages, 500, on_summary=shown.append) is True
+    # [system_prompt, initial_goal, summary_message, *recent_messages]:
+    # the initial user goal (index 1) is never touched; the summary
+    # replaces the middle slice.
+    assert messages[0]["role"] == "system"
+    assert messages[1]["content"] == "goal"
+    assert "checkpoint one" in messages[2]["content"]
+    assert len(messages) == 7
+    assert messages[3]["content"] == "recent 1"
+    assert messages[-1]["content"] == "recent 4"
+    # The summary was displayed via the callback and remembered for rolling updates.
+    # The box shows the kept head (system prompt + initial goal) plus the checkpoint.
+    assert shown == ["sys\n\ngoal\n\n## Primary Goal\ncheckpoint one"]
+    assert c.previous_summary == "## Primary Goal\ncheckpoint one"
+    # The compaction was logged with the events it processed.
+    events = c.session_log.events()
+    compactions = [e for e in events if e["type"] == "compaction"]
+    assert len(compactions) == 1
+    # The session log held the 2 initial messages; no earlier compaction
+    # exists, so both are processed by this one.
+    assert compactions[0]["events_processed"] == 2
+    assert compactions[0]["messages_replaced"] == 2
+    assert compactions[0]["summary_hash"] == summary_hash(
+        "## Primary Goal\ncheckpoint one"
+    )
+    # The summary message itself is logged, and marks the compaction point.
+    assert events[-1]["type"] == "message"
+    assert "checkpoint one" in events[-1]["message"]["content"]
+    # The compaction event is the second-to-last entry; the compactor
+    # points at it as the start of the next "pending" range.
+    assert events[c.last_compaction_index]["type"] == "compaction"
+
+
+def test_compact_keeps_tool_call_groups_intact(tmp_path):
+    """The recent-slice boundary never splits an assistant from its tools."""
+    c = make_compactor(tmp_path, max_context=100, min_remaining=5)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", heavy()),
+        msg("assistant", heavy("y")),
+        msg("assistant", None, tool_calls=[tool_call("c1")]),
+        msg("tool", "r1", tool_call_id="c1"),
+        msg("assistant", "r"),
+    ]
+    # keep_recent=4 would start at index 4 (the assistant) - fine.
+    # With keep_recent=1 the boundary would be the tool message: extend it.
+    # keep_recent=2 would start the window at the tool message (index 5):
+    # the boundary must extend back to the assistant message (index 4).
+    c.keep_recent = 2
+    assert c.compact(messages, 500) is True
+    roles = [m["role"] for m in messages]
+    assert "tool" in roles
+    tool_index = roles.index("tool")
+    assert messages[tool_index - 1]["role"] == "assistant"
+    assert messages[tool_index - 1]["tool_calls"][0]["id"] == "c1"
+
+
+def test_compact_empty_summary_keeps_history(tmp_path):
+    client = fake_client("   ")
+    c = Compactor(client, "m", 100, min_remaining=5)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", "t1"),
+        msg("assistant", "t2"),
+    ]
+    # Over budget, but an empty checkpoint must not destroy the history.
+    assert c.compact(messages, 500) is False
+    assert len(messages) == 4
+    assert c.previous_summary is None
+
+
+def test_compact_rolling_update_passes_previous_checkpoint(tmp_path):
+    client = fake_client("checkpoint v2")
+    c = Compactor(client, "m", 100, min_remaining=5)
+    c.previous_summary = "checkpoint v1"
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", heavy()),
+        msg("assistant", heavy("y")),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    assert c.compact(messages, 500) is True
+    payload = client.chat.completions.create.call_args.kwargs["messages"][1]["content"]
+    assert "### PREVIOUS CHECKPOINT:\ncheckpoint v1" in payload
+
+
+def test_compact_second_compaction_only_processes_new_events(tmp_path):
+    c = make_compactor(tmp_path, max_context=100, min_remaining=5)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", heavy()),
+        msg("assistant", heavy("y")),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    # The initial messages are logged first (as main() does).
+    c.session_log.log_message(messages[0])
+    c.session_log.log_message(messages[1])
+    c.compact(messages, 500)
+    first_index = c.last_compaction_index
+    # New exchanges after the compaction.
+    messages.append(msg("user", "next goal bit"))
+    c.session_log.log_message(messages[-1])
+    messages.append(msg("assistant", "continuing"))
+    c.session_log.log_message(messages[-1])
+    # Pending: the summary message logged by the first compaction plus the
+    # two new exchanges.
+    assert len(c.pending_events()) == 3
+    messages.append(msg("assistant", "t3"))
+    messages.append(msg("assistant", "t4"))
+    assert c.compact(messages, 500) is True
+    compactions = [e for e in c.session_log.events() if e["type"] == "compaction"]
+    assert len(compactions) == 2
+    # Only the events between the last compaction and now are processed.
+    assert compactions[1]["events_processed"] == 3
+    assert c.last_compaction_index > first_index
+
+
+def test_compact_protects_system_prompt_and_initial_goal(tmp_path):
+    c = make_compactor(tmp_path, max_context=100, min_remaining=5)
+    messages = [
+        msg("system", "the system prompt"),
+        msg("user", "the initial goal"),
+        msg("assistant", heavy()),
+        msg("assistant", heavy("y")),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    assert c.compact(messages, 10**6) is True
+    assert messages[0]["content"] == "the system prompt"
+    assert messages[1]["content"] == "the initial goal"
+
+
+def test_compact_without_session_log_still_works(tmp_path):
+    c = Compactor(fake_client(), "m", 100, min_remaining=5)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", heavy()),
+        msg("assistant", heavy("y")),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    assert c.compact(messages, 500) is True
+    assert c.last_compaction_index == -1
+    assert c.previous_summary == "checkpoint"
+
+
+# --- maybe_compact -------------------------------------------------------------------
+
+
+def test_maybe_compact_creates_compactor_and_compacts(tmp_path):
+    client = fake_client()
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", heavy()),
+        msg("assistant", heavy("y")),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    c = Compactor(client, "m", 100, min_remaining=5)
+    assert maybe_compact(client, "m", messages, compactor=c, prompt_tokens=500)
+    assert "checkpoint" in messages[2]["content"]
+
+
+def test_maybe_compact_reuses_given_compactor(tmp_path):
+    c = Compactor(fake_client(), "m", 100)
+    messages = [msg("user", "hi")]
+    assert maybe_compact(fake_client(), "m", messages, compactor=c) is False
+
+
+# --- summary_hash ------------------------------------------------------------------------
+
+
+def test_summary_hash_is_stable():
+    assert summary_hash("abc") == summary_hash("abc")
+    assert summary_hash("abc") != summary_hash("abd")
+    assert len(summary_hash("x")) == 64
+
+
+# --- constants ---------------------------------------------------------------------------
+
+
+def test_constants_sane():
+    assert compaction.COMPACT_RATIO == 0.8
+    assert compaction.MIN_REMAINING_TOKENS == 24000
+    assert compaction.KEEP_RECENT_MESSAGES == 4
+
+
+# --- coverage corner cases -------------------------------------------------------
+
+
+def test_safe_boundary_walks_past_nested_tool_group():
+    """An assistant preceded by a tool response is not a group origin."""
+    messages = [
+        msg("user", "a"),
+        msg("assistant", None, tool_calls=[tool_call("c1")]),
+        msg("tool", "r1", tool_call_id="c1"),
+        msg("assistant", None, tool_calls=[tool_call("c2")]),
+        msg("tool", "r2", tool_call_id="c2"),
+    ]
+    # The boundary at 4 walks back to assistant 3, whose predecessor is
+    # tool 2 (not an origin boundary), so it stops at 3.
+    assert safe_boundary(messages, 4) == 3
+
+
+def test_truncate_text_char_fallback_short_text_unchanged(monkeypatch):
+    monkeypatch.setattr(compaction, "get_encoder", lambda: None)
+    # count_tokens claims the text is over the limit, but it fits the
+    # head+tail char budget: it is left alone.
+    monkeypatch.setattr(compaction, "count_tokens", lambda text: 10**6)
+    assert truncate_text("b" * 50, 100, 10, 10) == "b" * 50
+
+
+def test_truncate_text_no_encoder_needed_but_short(monkeypatch):
+    # Encoder present, but the text is short enough after re-encoding.
+    monkeypatch.setattr(compaction, "count_tokens", lambda text: 10**6)
+    assert truncate_text("short", 100, 10, 10) == "short"
+
+
+def test_session_log_write_failure_removes_temp_file(tmp_path, monkeypatch):
+    """A failed write must not leave a half-written file behind."""
+    path = str(tmp_path / "session.jsonl")
+    log = SessionLog(path)
+    real_replace = os.replace
+
+    def fail_fsync(fd):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    with pytest.raises(OSError):
+        log.append({"type": "message"})
+    # The temp file was cleaned up and the target was never written.
+    assert not os.path.exists(path)
+    assert os.listdir(tmp_path) == []
+    assert real_replace is os.replace
+
+
+def test_compact_empty_summary_after_pruning_keeps_pruned(tmp_path):
+    """Pruning happened, then the summary came back empty: history stays."""
+    client = fake_client("   ")
+    c = Compactor(client, "m", 100, min_remaining=5)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", None, tool_calls=[tool_call()]),
+        msg("tool", heavy(), tool_call_id="c1"),
+        msg("assistant", "a " * 400),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    # Over budget; pruning helps a little, but the summary is empty.
+    assert c.compact(messages, 100000) is True
+    assert "tokens pruned" in messages[3]["content"]
+    # The history was not replaced (no summary message inserted).
+    assert not any(
+        "compacted into this checkpoint" in str(m["content"]) for m in messages
+    )
+    c.client.chat.completions.create.assert_called_once()

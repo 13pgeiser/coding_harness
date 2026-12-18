@@ -8,11 +8,13 @@ import tempfile
 import time
 from typing import Any
 
-import tiktoken
 from openai import OpenAI
 
 from coding_harness import guard as guard_module
 from coding_harness import ui
+from coding_harness.compaction import Compactor, SessionLog, estimate_tokens
+from coding_harness.tokens import count_tokens as _count_tokens
+from coding_harness.tokens import get_encoder
 from coding_harness.ui import ToolOutput
 
 # Timeout for a single run_shell command (seconds).
@@ -22,6 +24,8 @@ MAX_TOOL_TOKEN = 16384
 # Retry settings for transient model request failures.
 MAX_RETRY = 2
 RETRY_DELAY = 5.0
+# Name of the session file the conversation exchanges are logged to.
+SESSION_FILE = ".coding_harness_session.jsonl"
 
 # 1. Define the tools the agent can use
 tools: list[dict[str, Any]] = [
@@ -376,20 +380,6 @@ _TOOL_FUNCTIONS = {
 }
 
 
-_encoder: Any = None
-
-
-def _count_tokens(text: str) -> int:
-    """Count tokens with cl100k_base, falling back to a rough heuristic."""
-    global _encoder
-    if _encoder is None:
-        try:
-            _encoder = tiktoken.get_encoding("cl100k_base")
-        except Exception:  # noqa: BLE001 - offline or unavailable: use heuristic
-            return max(1, len(text) // 4)
-    return len(_encoder.encode(text))
-
-
 def _cap_content(content: str) -> str:
     """Limit tool output fed back to the model to MAX_TOOL_TOKEN tokens.
 
@@ -399,7 +389,7 @@ def _cap_content(content: str) -> str:
         return content
     if _count_tokens(content) <= MAX_TOOL_TOKEN:
         return content
-    encoder = _encoder
+    encoder = get_encoder()
     if encoder is None:
         kept = max(0, len(content) - MAX_TOOL_TOKEN * 4)
     else:
@@ -541,6 +531,7 @@ def _run_tool_call(
     messages: list,
     deadline: float | None = None,
     loop_guard: guard_module.LoopGuard | None = None,
+    session_log: SessionLog | None = None,
 ) -> guard_module.LoopAction | None:
     """Execute one assistant tool call and feed the result back into messages.
 
@@ -558,15 +549,16 @@ def _run_tool_call(
     ui.CONSOLE.print(f"{name}({arguments})", markup=False)
     start = time.monotonic()
     if deadline is not None and start > deadline:
-        messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": tool_call["id"],
-                "content": (
-                    f"Error: {name} was not executed: the step timeout was exceeded."
-                ),
-            }
-        )
+        message = {
+            "role": "tool",
+            "tool_call_id": tool_call["id"],
+            "content": (
+                f"Error: {name} was not executed: the step timeout was exceeded."
+            ),
+        }
+        messages.append(message)
+        if session_log is not None:
+            session_log.log_message(message)
         return None
     action: guard_module.LoopAction | None = None
     try:
@@ -611,7 +603,14 @@ def _run_tool_call(
     messages.append(
         {"role": "tool", "tool_call_id": tool_call["id"], "content": output.content}
     )
+    if session_log is not None:
+        session_log.log_message(messages[-1])
     return action
+
+
+def _show_summary(summary: str) -> None:
+    """Display the complete compaction checkpoint in a rich box."""
+    ui.CONSOLE.print(ui.compaction_panel(summary))
 
 
 # 4. The agent loop
@@ -622,6 +621,7 @@ def run_agent(
     max_context: int | None = None,
     step_timeout: float = 1800.0,
     loop_guard: guard_module.LoopGuard | None = None,
+    compactor: Compactor | None = None,
 ) -> None:
     """Run the agent until the model stops calling tools.
 
@@ -633,9 +633,18 @@ def run_agent(
     repetitions; when one is detected, an intervention message is injected,
     stale tool outputs may be pruned and the file-modifying tools are
     temporarily disabled to force a reflection.
+
+    ``compactor`` performs client-side context compaction: before every
+    model request the history is measured against the token budget and
+    compacted (heavy tool outputs pruned, older turns summarized) when it
+    is about to exceed the context window.
     """
     step = 0
     context_tokens: int | None = None
+    if compactor is None and max_context:
+        # A budget without an explicit compactor: measure and compact with
+        # a default one (no session log).
+        compactor = Compactor(client, model, max_context)
     tools_list = tools
     if loop_guard is not None and loop_guard.reflection_required():
         # The reflection lock engaged: the model must reply with text only.
@@ -645,6 +654,31 @@ def run_agent(
         step_start = time.monotonic()
         deadline = step_start + step_timeout
         step += 1
+
+        # Client-side compaction: keep the history within the budget before
+        # the request goes out. The proxy's prompt_tokens of the previous
+        # response is the best estimate (the last message is not yet
+        # encoded by the proxy, so it is excluded); on the first request -
+        # and after a compaction, which resets it - the local tiktoken
+        # estimate of the whole history is used, so the context counter
+        # and the compaction check are always up to date.
+        estimate = context_tokens
+        if estimate is None and max_context:
+            # No proxy value yet: the local estimate of the whole history
+            # feeds both the context counter and the compaction check.
+            estimate = estimate_tokens(messages)
+        if (
+            compactor is not None
+            and len(messages) > 1
+            and compactor.compact(messages, estimate, on_summary=_show_summary)
+        ):
+            # We restart "fresh": the loop-detection windows are cleared.
+            if loop_guard is not None:
+                loop_guard.reset()
+            # The compacted history can be measured locally right away.
+            estimate = estimate_tokens(messages)
+        context_tokens = estimate
+
         title = f"Step {step}"
         if context_tokens is not None and max_context:
             title += (
@@ -671,6 +705,8 @@ def run_agent(
                     "tool_calls": tool_calls or None,
                 }
             )
+            if compactor is not None and compactor.session_log is not None:
+                compactor.session_log.log_message(messages[-1])
 
             # If the model didn't call a tool, it's finished and replying to the user
             if not tool_calls:
@@ -687,7 +723,13 @@ def run_agent(
                 if time.monotonic() > deadline:
                     cancelled = True
                     break
-                action = _run_tool_call(tool_call, messages, deadline, loop_guard)
+                action = _run_tool_call(
+                    tool_call,
+                    messages,
+                    deadline,
+                    loop_guard,
+                    compactor.session_log if compactor else None,
+                )
                 if action is not None:
                     actions.append(action)
             if actions and not cancelled:
@@ -784,6 +826,15 @@ def parse_args() -> argparse.Namespace:
         help="Cancel any agent step that takes longer than this many "
         "seconds (default: %(default)s).",
     )
+    parser.add_argument(
+        "--max-context",
+        type=int,
+        default=None,
+        help="Maximum context window in tokens for client-side "
+        "compaction. The effective limit is min(given value, model "
+        "value); helps testing the compaction algorithm with small "
+        "local models.",
+    )
     return parser.parse_args()
 
 
@@ -809,6 +860,15 @@ def _ask_prompt() -> str:
     if data.strip():
         return data
     return "Implement TASK.md\n" if os.path.exists("TASK.md") else ""
+
+
+def session_path() -> str | None:
+    """Path of the session log file, or None when the directory is unusable."""
+    path = os.path.join(os.getcwd(), SESSION_FILE)
+    directory = os.path.dirname(path)
+    if not os.path.isdir(directory):
+        return None
+    return path
 
 
 def main() -> None:
@@ -838,6 +898,26 @@ def main() -> None:
             if entry.id == model:
                 max_context = getattr(entry, "max_model_len", None)
                 break
+
+    # Client-side compaction: the effective limit is min(--max-context,
+    # the model's max_model_len); --max-context mainly helps to test the
+    # compaction algorithm with small local models.
+    if args.max_context is not None:
+        max_context = (
+            min(args.max_context, max_context)
+            if max_context is not None
+            else args.max_context
+        )
+
+    # The conversation exchanges are logged to a session file in the
+    # current directory (best effort: a failing log must never break a run).
+    session_log: SessionLog | None = None
+    path = session_path()
+    if path is not None:
+        try:
+            session_log = SessionLog(path)
+        except OSError:
+            session_log = None
 
     tool_names = [tool["function"]["name"] for tool in tools]
     prompt = f"You are {model}, an expert senior software engineer.\n"
@@ -872,7 +952,19 @@ def main() -> None:
         },
         {"role": "user", "content": prompt},
     ]
-    run_agent(client, model, messages, max_context, args.step_timeout, loop_guard)
+    if session_log is not None:
+        session_log.log_message(messages[0])
+        session_log.log_message(messages[1])
+    compactor = Compactor(client, model, max_context, session_log=session_log)
+    run_agent(
+        client,
+        model,
+        messages,
+        max_context,
+        args.step_timeout,
+        loop_guard,
+        compactor,
+    )
 
     # Follow-up prompts continue the same conversation (unless --exit).
     while not args.exit and (task_md or extra):
@@ -890,7 +982,17 @@ def main() -> None:
             )
             continue
         messages.append({"role": "user", "content": command})
-        run_agent(client, model, messages, max_context, loop_guard=loop_guard)
+        if compactor is not None and compactor.session_log is not None:
+            compactor.session_log.log_message(messages[-1])
+        run_agent(
+            client,
+            model,
+            messages,
+            max_context,
+            step_timeout=args.step_timeout,
+            loop_guard=loop_guard,
+            compactor=compactor,
+        )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,510 @@
+"""Client-side context compaction.
+
+Before every model request the conversation history is measured against
+the token budget (the proxy's ``prompt_tokens`` when available, a
+``tiktoken`` estimate otherwise). When the budget is exceeded the history
+is compacted:
+
+* the system prompt and the initial user goal are never touched,
+* the most recent ``keep_recent`` messages are kept verbatim — the slice
+  boundary is extended backwards so an assistant ``tool_calls`` message is
+  never split from its ``tool`` responses (local inference servers such as
+  llama.cpp reject orphaned tool messages),
+* heavy tool outputs in the older messages are truncated first
+  (:func:`prune_tool_outputs`), so often no summarization is needed,
+* if the history is still too large, the middle slice of older turns is
+  sent to the local model in a separate, stateless completion call
+  (:func:`update_checkpoint`) and replaced by a single summary message,
+  resulting in ``[system_prompt, summary_message, *recent_messages]``.
+
+Every message appended to the conversation is logged to a session file
+(JSON lines, each tagged with its ``type``). Each compaction is logged
+too (with the range of events it processed), so repeated compactions of
+one session can be inspected. Only the events between the last compaction
+(or the start of the session) and now are processed for the next one.
+
+Note: replacing messages at the start of the conversation invalidates the
+prompt prefix cache on local engines, causing a one-time latency spike on
+the turn right after a compaction; the thresholds (``COMPACT_RATIO``) are
+set so compaction happens rarely.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+import time
+from typing import Any
+
+from coding_harness.tokens import count_tokens, decode_tokens, get_encoder
+
+# Compact once the history reaches this share of the context window.
+COMPACT_RATIO = 0.8
+# Compact as well when fewer than this many tokens are left.
+MIN_REMAINING_TOKENS = 24000
+# Number of recent messages always kept verbatim.
+KEEP_RECENT_MESSAGES = 4
+# Token threshold per message above which it counts as "heavy".
+HEAVY_TOOL_TOKENS = 1024
+# Head and tail kept when a heavy old tool output is pruned.
+PRUNE_HEAD_TOKENS = 256
+PRUNE_TAIL_TOKENS = 256
+# Placeholder used by guard.prune_context.
+PRUNED_PLACEHOLDER = "[... earlier tool output pruned ...]"
+# Marker of pruned (head + tail) tool outputs.
+PRUNED_MARKER = "[... "
+
+COMPACTION_SYSTEM_PROMPT = """You are a context compaction engine. Your job is to merge a previous state summary with new conversation turns into an updated, high-density state checkpoint.
+
+STRICT RULES:
+1. Preserve exact identifiers: keep all file paths, function names, variable names, CLI commands, URLs, and exact error messages verbatim.
+2. Separate facts from plans: clearly distinguish between actions already completed and actions still pending.
+3. Retain user constraints: never drop formatting rules, library preferences, or negative constraints (e.g., "do not use X").
+4. Eliminate noise: remove greetings, apologies, raw stack traces (keep only the root error line), and superseded attempts.
+5. Output ONLY the markdown structure below. Do not add conversational intro or outro text.
+
+REQUIRED OUTPUT FORMAT:
+## Primary Goal
+[1-2 sentences describing the user's overarching objective]
+
+## Constraints & Preferences
+- [Explicit rules, tech stack choices, or boundaries set by the user]
+
+## Completed Actions & Decisions
+- [Factual bullet points of what has been built, decided, or verified, including exact file/function names]
+
+## Current State & Artifacts
+- [Active files, key data structures, or configuration values currently in play]
+
+## Unresolved Issues & Next Steps
+- [Open bugs, pending questions, or the immediate next step to take]
+"""
+
+_SUMMARY_NOTE = (
+    "Earlier conversation turns were compacted into this checkpoint by "
+    "the harness. Continue the task from the current state described in "
+    "the checkpoint.\n\n"
+)
+
+
+# --- token measurement ---------------------------------------------------------
+
+
+def message_tokens(message: dict) -> int:
+    """Estimated token count of one message (content + tool-call arguments)."""
+    content = message.get("content")
+    text = content if isinstance(content, str) else ""
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        text += str(function.get("name") or "") + str(function.get("arguments") or "")
+    return count_tokens(text) + 4
+
+
+def estimate_tokens(messages: list) -> int:
+    """Estimated token count of the whole history."""
+    return sum(message_tokens(m) for m in messages)
+
+
+def current_tokens(messages: list, prompt_tokens: int | None = None) -> int:
+    """Tokens the next request will use.
+
+    ``prompt_tokens`` from the proxy is preferred (it counts the exact
+    encoded prompt); the local tiktoken estimate is the fallback.
+    """
+    if prompt_tokens is not None:
+        return prompt_tokens
+    return estimate_tokens(messages)
+
+
+def needs_compaction(
+    tokens: int, max_context: int | None, min_remaining: int = MIN_REMAINING_TOKENS
+) -> bool:
+    """Whether the history must be compacted before the next request.
+
+    True when either condition holds:
+
+    * the remaining margin is below ``min_remaining`` tokens
+      (``max_context - tokens < min_remaining``, default 24000), or
+    * the current context exceeds ``COMPACT_RATIO`` (0.8) of the context
+      window (``tokens > max_context * 0.8``).
+
+    The margin condition is checked first, so a huge history always
+    triggers compaction regardless of the ratio.
+    """
+    if not max_context or max_context <= 0:
+        return False
+    if max_context - tokens < min_remaining:
+        return True
+    return tokens > max_context * COMPACT_RATIO
+
+
+# --- protected slice boundary ----------------------------------------------------
+
+
+def safe_boundary(messages: list, boundary: int) -> int:
+    """Move ``boundary`` back so no tool call is split from its response.
+
+    If the message at ``boundary`` is a tool response, its assistant
+    message (and earlier tool responses of the same call group) are
+    included as well. Only *complete* groups are protected: if the
+    message before an assistant message is itself a tool response, the
+    group started earlier and splitting here is fine, so the walk stops.
+    """
+    while boundary > 0:
+        if boundary >= len(messages):
+            boundary = len(messages) - 1
+            if boundary <= 0:
+                break
+        message = messages[boundary]
+        if not (isinstance(message, dict) and message.get("role") == "tool"):
+            break
+        boundary -= 1
+        previous = messages[boundary]
+        if isinstance(previous, dict) and previous.get("role") == "tool":
+            # An earlier response of the same call group: keep walking.
+            continue
+        if (
+            isinstance(previous, dict)
+            and previous.get("role") == "assistant"
+            and previous.get("tool_calls")
+        ):
+            # The assistant message of this group. If the message before
+            # it is itself a tool response, the group started earlier and
+            # this assistant is not its origin: keep walking.
+            earlier = messages[boundary - 1] if boundary > 0 else None
+            if isinstance(earlier, dict) and earlier.get("role") == "tool":
+                continue
+            break  # complete group: everything from here on is kept
+        break  # orphaned tool message (or unexpected history): stop here
+    return max(boundary, 0)
+
+
+# --- pruning heavy tool outputs ----------------------------------------------------
+
+
+def truncate_text(text: str, max_tokens: int, head: int, tail: int) -> str:
+    """Keep the head and the tail of ``text``, marking the dropped middle."""
+    if max_tokens <= 0 or count_tokens(text) <= max_tokens:
+        return text
+    if get_encoder() is None:
+        head_chars = head * 4
+        tail_chars = tail * 4
+        if len(text) <= head_chars + tail_chars:
+            return text
+        dropped = len(text) - head_chars - tail_chars
+        return (
+            text[:head_chars]
+            + f"\n[... {dropped} characters pruned ...]\n"
+            + text[-tail_chars:]
+        )
+    ids = get_encoder().encode(text)
+    if len(ids) <= max_tokens:
+        return text
+    head_text = decode_tokens(ids[:head])
+    tail_text = decode_tokens(ids[len(ids) - tail :])
+    dropped = len(ids) - head - tail
+    return f"{head_text}\n[... {dropped} tokens pruned ...]\n{tail_text}"
+
+
+def prune_tool_outputs(messages: list, upto: int) -> int:
+    """Truncate heavy tool outputs in ``messages[:upto]`` in place.
+
+    Only messages that are neither already pruned nor placeholder-pruned
+    are touched; short outputs are left alone. Returns the number of
+    messages that were pruned.
+    """
+    pruned = 0
+    for message in messages[:upto]:
+        if not (isinstance(message, dict) and message.get("role") == "tool"):
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        if PRUNED_MARKER in content or content == PRUNED_PLACEHOLDER:
+            continue
+        if count_tokens(content) <= HEAVY_TOOL_TOKENS:
+            continue
+        message["content"] = truncate_text(
+            content, HEAVY_TOOL_TOKENS, PRUNE_HEAD_TOKENS, PRUNE_TAIL_TOKENS
+        )
+        pruned += 1
+    return pruned
+
+
+# --- summarization ------------------------------------------------------------------
+
+
+def transcript_of(messages: list) -> str:
+    """Flat transcript of messages for the summarization prompt."""
+    lines = []
+    for message in messages:
+        role = str(message.get("role", "?"))
+        content = message.get("content")
+        if not isinstance(content, str):
+            content = ""
+        line = f"{role.upper()}: {content}"
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            line += (
+                f" [tool_call {function.get('name', '')}"
+                f"({function.get('arguments', '')})]"
+            )
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def update_checkpoint(
+    client, model: str, previous_summary: str | None, new_turns: list
+) -> str:
+    """Merge the previous checkpoint with new turns via a stateless call.
+
+    The previous checkpoint (if one exists) is passed along, so repeated
+    compactions produce rolling updates instead of losing old context.
+    Returns the updated checkpoint markdown (empty for an empty reply).
+    """
+    transcript = transcript_of(new_turns)
+    user_payload = (
+        "### PREVIOUS CHECKPOINT:\n"
+        f"{previous_summary or 'None (First compaction)'}\n\n"
+        "### NEW CONVERSATION TURNS TO MERGE:\n"
+        f"{transcript}"
+    )
+    response = client.chat.completions.create(
+        model=model,
+        temperature=0.0,  # deterministic: prevent creative drift
+        messages=[
+            {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
+            {"role": "user", "content": user_payload},
+        ],
+    )
+    message = response.choices[0].message
+    content = getattr(message, "content", None)
+    return content if isinstance(content, str) else ""
+
+
+# --- session log ----------------------------------------------------------------------
+
+
+def _write_atomic(path: str, content: str) -> None:
+    """Write a file atomically: a temp file is written first, then renamed."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=directory, delete=False
+    ) as f:
+        tmp_path = f.name
+        try:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
+    os.replace(tmp_path, path)
+
+
+class SessionLog:
+    """Append-only JSON-lines log of every conversation exchange.
+
+    Each line tags one event by ``type`` (``message``, ``compaction``,
+    ``prune``, ...), so the exchanges of a session can be replayed and
+    the compaction points inspected. The log is written atomically.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self._events: list[dict] = []
+
+    def append(self, event: dict) -> None:
+        record = {"ts": time.time(), **event}
+        self._events.append(record)
+        _write_atomic(self.path, "".join(json.dumps(e) + "\n" for e in self._events))
+
+    def log_message(self, message: dict) -> None:
+        """Log one conversation message, tagged by its role."""
+        self.append(
+            {
+                "type": "message",
+                "role": message.get("role"),
+                "message": message,
+            }
+        )
+
+    def events(self) -> list[dict]:
+        """All logged events so far."""
+        return list(self._events)
+
+    def events_since(self, compaction_index: int) -> list[dict]:
+        """Events after the compaction at ``compaction_index`` (-1: from start)."""
+        return self._events[compaction_index + 1 :]
+
+
+def summary_hash(text: str) -> str:
+    """SHA-256 of a checkpoint summary (stamped into the session log)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# --- the compactor ----------------------------------------------------------------------
+
+
+class Compactor:
+    """Decides when (and how) the conversation history is compacted."""
+
+    def __init__(
+        self,
+        client: Any,
+        model: str,
+        max_context: int | None = None,
+        *,
+        keep_recent: int = KEEP_RECENT_MESSAGES,
+        min_remaining: int = MIN_REMAINING_TOKENS,
+        session_log: SessionLog | None = None,
+    ):
+        self.client = client
+        self.model = model
+        self.max_context = max_context
+        self.keep_recent = keep_recent
+        self.min_remaining = min_remaining
+        self.session_log = session_log
+        self.previous_summary: str | None = None
+        self.last_compaction_index = -1
+        self.summary_tokens = 0
+
+    # --- budget ---------------------------------------------------------------
+
+    def tokens(self, messages: list, prompt_tokens: int | None = None) -> int | None:
+        """Tokens the next request will use (proxy value preferred)."""
+        if prompt_tokens is not None:
+            return prompt_tokens
+        return estimate_tokens(messages)
+
+    def should_compact(self, tokens: int | None) -> bool:
+        return tokens is not None and needs_compaction(
+            tokens, self.max_context, self.min_remaining
+        )
+
+    def pending_events(self) -> list[dict]:
+        """Logged events since the last compaction (or the session start)."""
+        if self.session_log is None:
+            return []
+        return self.session_log.events_since(self.last_compaction_index)
+
+    # --- compaction -------------------------------------------------------------
+
+    def compact(
+        self, messages: list, prompt_tokens: int | None = None, on_summary=None
+    ) -> bool:
+        """Compact ``messages`` in place if the budget is exceeded.
+
+        ``messages[0]`` (the system prompt) and ``messages[1]`` (the
+        initial user goal) are always kept verbatim. Returns True when
+        the history was modified. ``on_summary`` (optional) receives the
+        checkpoint markdown so the UI can display it.
+        """
+        tokens = current_tokens(messages, prompt_tokens)
+        if not self.should_compact(tokens):
+            return False
+
+        # The first index that may be removed, and the start of the recent
+        # window that is always kept verbatim.
+        boundary = self._protected_boundary(messages)
+        recent_start = safe_boundary(messages, max(0, len(messages) - self.keep_recent))
+        if recent_start <= boundary:
+            # Nothing removable between the protected head and the recent
+            # messages: the history is all critical context.
+            return False
+
+        # Prune heavy tool outputs in the older messages first: often the
+        # history fits into the budget without any summarization.
+        pruned = prune_tool_outputs(messages, recent_start)
+        if self.session_log is not None and pruned:
+            self.session_log.append(
+                {
+                    "type": "prune",
+                    "tool_outputs_pruned": pruned,
+                    "messages_scanned": recent_start,
+                }
+            )
+
+        # Heavy tool outputs pruned: the history may fit into the budget now.
+        tokens = current_tokens(messages, None)
+        if not self.should_compact(tokens):
+            return pruned > 0
+
+        # Summarize the middle slice (everything before the recent messages,
+        # after the protected head).
+        middle = messages[boundary:recent_start]
+        summary = update_checkpoint(
+            self.client, self.model, self.previous_summary, middle
+        )
+        if not summary.strip():
+            # An empty checkpoint would lose information: keep the history.
+            return pruned > 0
+
+        # Replace the history with
+        # [system_prompt, summary_message, *recent_messages].
+        head = messages[:boundary]
+        summary_message = {"role": "user", "content": _SUMMARY_NOTE + summary}
+        messages[:] = [*head, summary_message, *messages[recent_start:]]
+
+        # Show what the conversation becomes after compaction: the
+        # system prompt and the initial goal are kept at the top.
+        if on_summary is not None:
+            kept_head = "\n\n".join(
+                str(m.get("content"))
+                for m in messages[:boundary]
+                if isinstance(m.get("content"), str) and m.get("content")
+            )
+            on_summary(f"{kept_head}\n\n{summary}" if kept_head else summary)
+
+        self.previous_summary = summary
+        self.summary_tokens = count_tokens(summary_message["content"])
+        if self.session_log is not None:
+            # The events processed are everything since the previous
+            # compaction (or the start of the session).
+            processed = len(self.pending_events())
+            self.session_log.append(
+                {
+                    "type": "compaction",
+                    "summary_hash": summary_hash(summary),
+                    "tokens_before": tokens,
+                    "summary_tokens": self.summary_tokens,
+                    "events_processed": processed,
+                    "messages_replaced": len(middle),
+                    "summary": summary,
+                }
+            )
+            # The compaction event itself marks the start of the next
+            # "pending" range: the following summary message and all
+            # later exchanges are processed by the next compaction.
+            self.last_compaction_index = len(self.session_log.events()) - 1
+            self.session_log.log_message(summary_message)
+        return True
+
+    def _protected_boundary(self, messages: list) -> int:
+        """First index that may be pruned or summarized.
+
+        The system prompt and the initial user goal (the first two
+        messages) are protected; the boundary is additionally moved back
+        so no assistant tool-call group is split.
+        """
+        boundary = min(2, len(messages) - 1) if len(messages) > 1 else len(messages)
+        return safe_boundary(messages, boundary)
+
+
+def maybe_compact(
+    client: Any,
+    model: str,
+    messages: list,
+    compactor: Compactor | None = None,
+    max_context: int | None = None,
+    prompt_tokens: int | None = None,
+    on_summary=None,
+) -> bool:
+    """Convenience wrapper: create a :class:`Compactor` and compact once.
+
+    Returns True when the history was compacted.
+    """
+    compactor = compactor or Compactor(client, model, max_context)
+    return compactor.compact(messages, prompt_tokens, on_summary)

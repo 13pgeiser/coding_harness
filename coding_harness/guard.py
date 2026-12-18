@@ -294,6 +294,18 @@ class LoopGuard:
         """Clear the reflection requirement (a text-only reply arrived)."""
         self._reflection_required = False
 
+    def reset(self) -> None:
+        """Clear all detector state.
+
+        Called when the conversation was compacted: the model continues
+        from the checkpoint, so the harness restarts "fresh" and old
+        actions, file states and error signatures must not trigger.
+        """
+        self._actions.clear()
+        self._oscillation.clear()
+        self._last_signature = None
+        self._last_signature_count = 0
+
 
 def tools_parameter(tools: list, guard: LoopGuard | None = None):
     """The tool list sent to the model, minus the disabled file-modifying tools.

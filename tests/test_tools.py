@@ -553,9 +553,9 @@ def test_cap_content_zero_means_no_limit(monkeypatch):
 
 def test_cap_content_fallback_without_encoder(monkeypatch):
     monkeypatch.setattr(main_module, "MAX_TOOL_TOKEN", 5)
-    monkeypatch.setattr(main_module, "_encoder", None)
     monkeypatch.setattr(
-        main_module.tiktoken, "get_encoding", mock.Mock(side_effect=ValueError("x"))
+        "coding_harness.tokens.tiktoken.get_encoding",
+        mock.Mock(side_effect=ValueError("x")),
     )
     capped = _cap_content("a" * 100)
     assert capped.startswith("[... output truncated to 5 tokens ...]\n")
@@ -563,11 +563,18 @@ def test_cap_content_fallback_without_encoder(monkeypatch):
 
 
 def test_count_tokens_fallback_without_encoder(monkeypatch):
-    monkeypatch.setattr(main_module, "_encoder", None)
     monkeypatch.setattr(
-        main_module.tiktoken, "get_encoding", mock.Mock(side_effect=ValueError("x"))
+        "coding_harness.tokens.tiktoken.get_encoding",
+        mock.Mock(side_effect=ValueError("x")),
     )
     assert _count_tokens("abcd") == 1
+
+
+def test_cap_content_encoder_none(monkeypatch):
+    monkeypatch.setattr(main_module, "MAX_TOOL_TOKEN", 5)
+    monkeypatch.setattr("coding_harness.main.get_encoder", lambda: None)
+    capped = _cap_content("a" * 100)
+    assert capped.startswith("[... output truncated to 5 tokens ...]\n")
 
 
 def test_execute_tool_caps_output_content(tmp_path):
