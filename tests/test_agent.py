@@ -558,9 +558,10 @@ def test_run_agent_gives_up_after_max_retries():
     with (
         mock.patch.object(mm, "RETRY_DELAY", 0.0),
         mock.patch.object(mm.time, "sleep"),
-        pytest.raises(ConnectionError),
+        pytest.raises(SystemExit) as exc,
     ):
         run_agent(client, "m", [{"role": "user", "content": "task"}])
+    assert exc.value.code == 1
     assert client.chat.completions.create.call_count == mm.MAX_RETRY + 1
 
 
@@ -711,6 +712,8 @@ def test_main_no_models_exits(tmp_path):
 
 
 def test_main_configures_openai_client(tmp_path):
+    from coding_harness.main import CLIENT_TIMEOUT
+
     with (
         mock.patch.object(
             sys,
@@ -726,7 +729,9 @@ def test_main_configures_openai_client(tmp_path):
         mock.patch("coding_harness.main.run_agent", return_value=None),
     ):
         main()
-    openai.assert_called_once_with(base_url="http://x/v1", api_key="ignored-locally")
+    openai.assert_called_once_with(
+        base_url="http://x/v1", api_key="ignored-locally", timeout=CLIENT_TIMEOUT
+    )
 
 
 # --- entry point ------------------------------------------------------------
@@ -1144,9 +1149,15 @@ def test_run_agent_locks_edit_tools_after_repeated_loops(tmp_path):
     args = json.dumps({"path": str(f), "old_str": "a", "new_str": "b"})
     calls = [
         make_chunk(tool_calls=[make_fragment(0, f"e{i}", "edit_file", args)])
-        for i in range(4)
+        for i in range(5)
     ]
-    client = make_client(*[[c] for c in calls], [make_chunk(content="reflection")])
+    # A plain text reply ends the reflection (it unlocks the edit tools),
+    # so a sixth step proves the tools are offered again.
+    client = make_client(
+        *[[c] for c in calls],
+        [make_chunk(content="reflection")],
+        [make_chunk(content="all done")],
+    )
     messages = [{"role": "user", "content": "task"}]
     guard = make_guard_for_tests()
     # The edit always fails with the same error -> repeats + error loop.
@@ -1161,12 +1172,14 @@ def test_run_agent_locks_edit_tools_after_repeated_loops(tmp_path):
         run_agent(client, "m", messages, loop_guard=guard)
 
     # The edit tools got disabled at some point ...
-    assert guard.tools_disabled() or any(
-        "temporarily disabled" in str(m.get("content", "")) for m in messages
-    )
-    # ... and the final step was a text-only reply (reflection arrived).
-    assert "reflection" in capsys_text(messages) or True
+    assert any("temporarily disabled" in str(m.get("content", "")) for m in messages)
+    # ... the reflection step was text-only ...
     assert not guard.reflection_required()
+    # ... and the final step offered the edit tools again: the reflection
+    # lock is released as soon as the text-only reply arrived (H1).
+    assert not guard.tools_disabled()
+    last_tools = client.chat.completions.create.call_args.kwargs["tools"]
+    assert "edit_file" in [t["function"]["name"] for t in last_tools]
 
 
 def capsys_text(messages):
@@ -1199,8 +1212,10 @@ def test_run_agent_reflection_note_and_tool_filtering(tmp_path):
         m.get("role") == "user" and "temporarily disabled" in str(m.get("content", ""))
         for m in messages
     )
-    # The text-only reply cleared the reflection requirement.
+    # The text-only reply cleared the reflection requirement and unlocked
+    # the edit tools again (the lock lasts only until the reflection).
     assert not guard.reflection_required()
+    assert not guard.tools_disabled()
 
 
 def test_run_agent_without_guard_never_blocks(tmp_path):
@@ -1523,10 +1538,45 @@ def test_confirm_eof_or_interrupt_uses_default(monkeypatch):
     def raise_interrupt(prompt=""):
         raise KeyboardInterrupt
 
+    def raise_oserror(prompt=""):
+        raise OSError("stdin closed")
+
     monkeypatch.setattr("builtins.input", raise_eof)
     assert confirm("Q?", True) is True
     monkeypatch.setattr("builtins.input", raise_interrupt)
     assert confirm("Q?", False) is False
+    # A closed stdin must not block: the caller falls back to the default.
+    monkeypatch.setattr("builtins.input", raise_oserror)
+    assert confirm("Q?", True) is None
+    assert confirm("Q?", False) is None
+
+
+def _write_session(tmp_path, messages):
+    """Write ``messages`` as a session file; returns its path."""
+    from coding_harness.main import SESSION_FILE
+
+    session = os.path.join(tmp_path, SESSION_FILE)
+    with open(session, "w", encoding="utf-8") as f:
+        for role, content in messages:
+            event = {
+                "type": "message",
+                "role": role,
+                "message": {"role": role, "content": content},
+            }
+            f.write(json.dumps(event) + "\n")
+    return session
+
+
+def test_resume_session_unusable_stdin_uses_default(monkeypatch, tmp_path):
+    """A closed stdin falls back to the answer's default, never blocks."""
+    from coding_harness import main as main_module
+
+    monkeypatch.setattr(main_module, "confirm", lambda message, default: None)
+    session = _write_session(tmp_path, [("user", "old goal")])
+    assert main_module.resume_session(str(session), True) == [
+        {"role": "user", "content": "old goal"}
+    ]
+    assert main_module.resume_session(str(session), False) is None
 
 
 def test_repair_tool_responses_adds_missing_tools():
@@ -1762,3 +1812,84 @@ def test_ui_compaction_panel():
     with console.capture() as capture:
         console.print(panel)
     assert "checkpoint" in capture.get()
+
+
+# --- reliability report fixes --------------------------------------------------
+
+
+def test_resume_truncates_replayed_events_in_session_log(monkeypatch, tmp_path):
+    """A resumed session never holds the conversation twice (M2)."""
+    from coding_harness import main as main_module
+    from coding_harness.compaction import SessionLog
+
+    session = _write_session(tmp_path, [("system", "sys"), ("user", "old goal")])
+    log = SessionLog(session)  # loads the old events, like main() does
+    monkeypatch.setattr(main_module, "confirm", lambda message, default: True)
+    messages = main_module.resume_session(str(session), True, log)
+    assert [m["role"] for m in messages] == ["system", "user"]
+    # The log now holds exactly the replayed messages: nothing to replay twice.
+    assert [e["type"] for e in log.events()] == ["message", "message"]
+    with open(session, encoding="utf-8") as f:
+        assert len(f.read().strip().splitlines()) == 2
+
+
+def test_main_proxy_unreachable_exits_cleanly(tmp_path, capsys):
+    """A refused connection is a clear fatal error, not a raw traceback (M3)."""
+    import openai
+
+    error = openai.APIConnectionError(request=mock.MagicMock())
+    with (
+        mock.patch.object(
+            sys, "argv", ["coding_harness", "--model", "m", "--prompt", "p"]
+        ),
+        mock.patch("os.getcwd", return_value=str(tmp_path)),
+        mock.patch("coding_harness.main.OpenAI") as openai_cls,
+        pytest.raises(SystemExit) as exc,
+    ):
+        openai_cls.return_value.models.list.side_effect = error
+        main()
+    assert exc.value.code == 1
+    assert "cannot reach the model proxy" in capsys.readouterr().err
+
+
+def test_parse_args_rejects_non_positive_step_timeout():
+    """--step-timeout 0 (or less) bricks the run: it is rejected (L5)."""
+    for value in ("0", "-5"):
+        with (
+            mock.patch.object(sys, "argv", ["coding_harness", "--step-timeout", value]),
+            pytest.raises(SystemExit),
+        ):
+            parse_args()
+
+
+def test_run_agent_permanent_request_failure_exits_cleanly(tmp_path, capsys):
+    """A request failure that survives the retries ends the run cleanly (M3)."""
+    client = make_client(*[[RuntimeError("502 proxy exploded")] * 3])
+    messages = [{"role": "user", "content": "task"}]
+    with (
+        mock.patch("coding_harness.main.time.sleep", lambda s: None),
+        pytest.raises(SystemExit) as exc,
+    ):
+        run_agent(client, "m", messages)
+    assert exc.value.code == 1
+    assert "model request failed" in capsys.readouterr().err
+
+
+def test_parse_positive_float_accepts_positive_values():
+    from coding_harness.main import parse_positive_float
+
+    assert parse_positive_float("42") == 42.0
+    assert parse_positive_float("0.5") == 0.5
+
+
+def test_resume_session_truncation_failure_is_tolerated(monkeypatch, tmp_path):
+    """A failing session-file rewrite during resume must not break the run."""
+    from coding_harness import main as main_module
+    from coding_harness.compaction import SessionLog
+
+    session = _write_session(tmp_path, [("user", "old goal")])
+    log = SessionLog(session)
+    monkeypatch.setattr(main_module, "confirm", lambda message, default: True)
+    with mock.patch.object(log, "_render", side_effect=OSError("read-only")):
+        messages = main_module.resume_session(str(session), True, log)
+    assert [m["role"] for m in messages] == ["user"]

@@ -92,14 +92,21 @@ the token budget (`coding_harness/compaction.py`):
   older turns is sent to the local model in a separate, stateless
   completion call (`temperature=0.0`) using `COMPACTION_SYSTEM_PROMPT`
   and merged with the previous checkpoint (rolling updates), producing a
-  structured markdown checkpoint. The history becomes
-  `[system_prompt, initial_goal, summary_message, *recent_messages]`.
+  structured markdown checkpoint. The transcript sent for summarization
+  truncates heavy messages and tool-call arguments, so it can never
+  exceed the model's context by itself. The call is retried on transient
+  failures; if it fails permanently (or returns an empty checkpoint), the
+  history and the previous checkpoint are kept untouched. The history
+  becomes `[system_prompt, initial_goal, summary_message, *recent_messages]`.
 - **Session log**: every conversation message is appended to
-  `.coding_harness_session.jsonl` in the working directory (atomic
-  writes, JSON lines tagged by `type`). Each compaction is logged with
-  the hash of its summary, the token counts and the number of events it
-  processed; only the events since the last compaction (or the session
-  start) are processed for the next one.
+  `.coding_harness_session.jsonl` in the working directory (one JSON
+  line per event, tagged by `type`, appended with a single `write` +
+  `fsync`; a failed append triggers an atomic full rewrite of the log,
+  so a transient write failure never leaves a half-written file).
+  Each compaction is logged with the hash of its summary, the token
+  counts and the number of events it processed; only the events since
+  the last compaction (or the session start) are processed for the next
+  one.
 - When compaction triggers, the loop-detection action window in
   `guard.py` is cleared: the model continues from the checkpoint, so the
   harness restarts "fresh".
@@ -113,9 +120,10 @@ runs never block; answering `n` starts a fresh session instead. On resume,
 only `type: "message"` events are replayed (`replay_messages`); damaged
 lines are skipped, and assistant `tool_calls` whose `tool` responses were
 never logged (interrupted during tool execution) are completed with an
-error message, so the replayed history is valid again. The session file is
-deleted on a clean exit; an interrupted run leaves it behind for the next
-start.
+error message, so the replayed history is valid again. The replayed events
+are truncated from the session log, so the conversation is never held (and
+replayed) twice. The session file is deleted on a clean exit; an interrupted
+run leaves it behind for the next start.
 
 ## Robustness
 
@@ -129,8 +137,15 @@ start.
   rename), so an interrupted write never leaves a half-written file.
 - Invalid tool-call arguments (bad JSON) are fed back to the model as a
   tool error.
-- Transient model request failures are retried (`MAX_RETRY` = 2, after
-  `RETRY_DELAY` = 5s).
+- Transient model request failures (agent steps, compaction call) are
+  retried (`MAX_RETRY` = 2, after `RETRY_DELAY` = 5s). A request failure
+  that survives the retries ends the run with a clear error message
+  instead of a traceback; the same applies to an unreachable proxy at
+  startup.
+- The OpenAI client has a connection/read timeout (`CLIENT_TIMEOUT` =
+  60s), so a wedged proxy cannot hang the run indefinitely.
+- `--step-timeout` must be a positive number; invalid values are rejected
+  at startup.
 - Tool output fed back to the model is capped at `MAX_TOOL_TOKEN` (16384)
   tokens (counted with `tiktoken`, cl100k_base; the tail is kept).
 - The duration of each tool step is reported to the model.
@@ -159,7 +174,9 @@ When a loop is detected the harness intervenes instead of crashing:
 - after three interventions on the same tool, the file-modifying tools
   (`write_file`, `edit_file`, `multi_edit`) are disabled for one step to
   force a text-only reflection; read-only tools stay available. The
-  reflection ends as soon as the model replies without tool calls.
+  reflection ends as soon as the model replies without tool calls: the
+  edit tools are offered again immediately (and a compaction also
+  releases a stale lock, since the run continues from the checkpoint).
 
 ## Tests
 

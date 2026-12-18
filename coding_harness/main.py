@@ -4,14 +4,15 @@ import os
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any
 
+import openai
 from openai import OpenAI
 
 from coding_harness import guard as guard_module
 from coding_harness import ui
+from coding_harness.atomic import write_atomic
 from coding_harness.compaction import (
     Compactor,
     SessionLog,
@@ -29,6 +30,10 @@ MAX_TOOL_TOKEN = 16384
 # Retry settings for transient model request failures.
 MAX_RETRY = 2
 RETRY_DELAY = 5.0
+# Connection/read timeout (seconds) for the OpenAI client itself: a wedged
+# proxy must not hang the run indefinitely (the streaming loop enforces
+# the much shorter per-step deadline on top of it).
+CLIENT_TIMEOUT = 60.0
 # Name of the session file the conversation exchanges are logged to.
 SESSION_FILE = ".coding_harness_session.jsonl"
 
@@ -246,23 +251,8 @@ def _kill_process_group(proc: subprocess.Popen) -> None:
 
 
 def _write_atomic(path: str, content: str) -> None:
-    """Write a file atomically: a temp file is written first, then renamed.
-
-    An interrupted write can therefore never leave a half-written file behind.
-    """
-    directory = os.path.dirname(os.path.abspath(path)) or "."
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=directory, delete=False
-    ) as f:
-        tmp_path = f.name
-        try:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        except BaseException:
-            os.unlink(tmp_path)
-            raise
-    os.replace(tmp_path, path)
+    """Write a file atomically (see :func:`coding_harness.atomic.write_atomic`)."""
+    write_atomic(path, content)
 
 
 def _tool_write_file(args: dict) -> ToolOutput:
@@ -528,7 +518,7 @@ def _tool_call_state(name: str, arguments: str) -> dict[str, str | None]:
             return {}
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
         return {}
-    return {path: guard_module._hash_file_default(path)}
+    return {path: guard_module.hash_file(path)}
 
 
 def _run_tool_call(
@@ -699,6 +689,12 @@ def run_agent(
             )
         except TimeoutError:
             cancelled = True
+        except Exception as e:  # noqa: BLE001 - the request failed for good
+            print(f"Error: model request failed after retries: {e}", file=sys.stderr)
+            ui.CONSOLE.print(
+                "[bold red]Model request failed; stopping the run.[/bold red]"
+            )
+            sys.exit(1)
 
         if not cancelled:
             if prompt_tokens is not None:
@@ -798,6 +794,14 @@ def is_docker() -> bool:
     return any(marker in data for marker in ("docker", "containerd", "kubepods"))
 
 
+def parse_positive_float(value: str) -> float:
+    """Argparse type: a number strictly greater than zero."""
+    result = float(value)
+    if result <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive number, got: {value}")
+    return result
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="coding_harness", description="Minimal coding agent harness."
@@ -826,7 +830,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--step-timeout",
-        type=float,
+        type=parse_positive_float,
         default=1800.0,
         help="Cancel any agent step that takes longer than this many "
         "seconds (default: %(default)s).",
@@ -912,17 +916,23 @@ def repair_tool_responses(messages: list) -> None:
             )
 
 
-def confirm(message: str, default: bool) -> bool:
-    """Ask a yes/no question; the answer of ``default`` ends an empty reply."""
+def confirm(message: str, default: bool) -> bool | None:
+    """Ask a yes/no question; the answer of ``default`` ends an empty reply.
+
+    ``None`` means "no usable stdin" (e.g. a closed pipe): the caller
+    falls back to ``default`` without blocking on the question.
+    """
     suffix = "[Y/n]" if default else "[y/N]"
     while True:
         try:
             answer = input(f"{message} {suffix} ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             return default
+        except (OSError, ValueError):
+            # No usable stdin (a closed pipe): never block on the question.
+            return None
         if not answer:
-            # An empty reply takes the default; ``input("")`` reads stdin,
-            # which must not raise even when output is captured (tests).
+            # An empty reply takes the default.
             return default
         if answer in ("y", "yes"):
             return True
@@ -931,24 +941,38 @@ def confirm(message: str, default: bool) -> bool:
         print("Please answer 'y' or 'n'.")
 
 
-def resume_session(path: str | None, default: bool) -> list | None:
+def resume_session(
+    path: str | None, default: bool, session_log: SessionLog | None = None
+) -> list | None:
     """Ask whether to resume the session at ``path``; return its messages.
 
     None when there is no session file, the user declined, the file is
     unreadable or it holds no usable messages (a fresh session is started
-    in all those cases).
+    in all those cases). ``session_log`` (the log that loaded the file)
+    is reset to the replayed history, so the replayed messages are not
+    logged again and the session file never holds the conversation twice.
     """
     if path is None or not os.path.exists(path):
         return None
-    if not confirm("Resume previous session?", default):
+    answer = confirm("Resume previous session?", default)
+    if answer is None:
+        answer = default
+    if not answer:
         return None
     try:
         messages = replay_messages(path)
     except OSError:
         messages = []
-    repair_tool_responses(messages)
     if not messages:
         return None
+    repair_tool_responses(messages)
+    if session_log is not None:
+        kept = [
+            event
+            for event in session_log.events()
+            if event.get("type") == "message" and event.get("message") in messages
+        ]
+        session_log.truncate_from(len(kept))
     return messages
 
 
@@ -958,9 +982,17 @@ def main() -> None:
     client = OpenAI(
         base_url=args.base_url,
         api_key="ignored-locally",
+        timeout=CLIENT_TIMEOUT,
     )
 
-    models = client.models.list()
+    try:
+        models = client.models.list()
+    except (openai.APIConnectionError, openai.APIStatusError) as e:
+        print(
+            f"Error: cannot reach the model proxy at {args.base_url}: {e}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     max_context = None
     loop_guard = guard_module.LoopGuard()
     if args.model is None:
@@ -1007,7 +1039,7 @@ def main() -> None:
     task_md = os.path.exists("TASK.md")
     extra = ""
     if session_log is not None:
-        initial_messages = resume_session(path, args.exit)
+        initial_messages = resume_session(path, args.exit, session_log)
     if initial_messages is not None:
         messages = initial_messages
         ui.CONSOLE.print("[bold cyan]Resumed previous session.[/bold cyan]")

@@ -149,7 +149,7 @@ class LoopGuard:
     ):
         self.window = window
         self.error_repeat_limit = error_repeat_limit
-        self._file_hash = file_hash or _hash_file_default
+        self._file_hash = file_hash or hash_file
         self._actions: deque[tuple[str, str]] = deque(maxlen=window)
         self._oscillation: dict[str, tuple[dict, dict]] = {}
         self._last_signature: str | None = None
@@ -291,20 +291,31 @@ class LoopGuard:
         return self._reflection_required
 
     def clear_reflection(self) -> None:
-        """Clear the reflection requirement (a text-only reply arrived)."""
+        """Clear the reflection lock (a text-only reply arrived).
+
+        The edit tools are re-enabled as well: the lock lasts only until
+        the model has reflected in plain text (as AGENTS.md promises).
+        """
         self._reflection_required = False
+        self._locked_tools.clear()
 
     def reset(self) -> None:
-        """Clear all detector state.
+        """Clear all detector state, including the reflection lock.
 
         Called when the conversation was compacted: the model continues
         from the checkpoint, so the harness restarts "fresh" and old
-        actions, file states and error signatures must not trigger.
+        actions, file states and error signatures must not trigger. The
+        edit lock (and the interventions that led to it) are part of
+        that stale state, so a compaction also recovers the file-modifying
+        tools.
         """
         self._actions.clear()
         self._oscillation.clear()
         self._last_signature = None
         self._last_signature_count = 0
+        self._interventions.clear()
+        self._locked_tools.clear()
+        self._reflection_required = False
 
 
 def tools_parameter(tools: list, guard: LoopGuard | None = None):
@@ -332,7 +343,7 @@ def inject_intervention(messages: list, action: LoopAction) -> None:
     messages.append({"role": "user", "content": action.message})
 
 
-def _hash_file_default(path: str) -> str | None:
+def hash_file(path: str) -> str | None:
     """SHA-256 of a file's content; None if the file cannot be read."""
     try:
         with open(path, "rb") as f:

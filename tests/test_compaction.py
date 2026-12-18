@@ -5,8 +5,6 @@ import os
 from types import SimpleNamespace
 from unittest import mock
 
-import pytest
-
 from coding_harness import compaction
 from coding_harness.compaction import (
     COMPACTION_SYSTEM_PROMPT,
@@ -279,6 +277,24 @@ def test_transcript_of_handles_non_string_content():
     assert transcript_of([{"role": "user"}]) == "USER: "
 
 
+def test_transcript_of_truncates_heavy_messages():
+    """The transcript truncates huge messages (and tool arguments) (H3)."""
+    big = "word " * 8000  # ~8000 tokens
+    messages = [
+        msg("tool", big, tool_call_id="t1"),
+        msg(
+            "assistant",
+            None,
+            tool_calls=[tool_call(name="write_file", arguments=big)],
+        ),
+    ]
+    transcript = transcript_of(messages)
+    # Both the tool content and the tool-call arguments are truncated.
+    assert "tokens pruned" in transcript
+    assert transcript.count("tokens pruned") == 2
+    assert transcript.count("word") < big.count("word")
+
+
 # --- update_checkpoint ----------------------------------------------------------------
 
 
@@ -309,6 +325,29 @@ def test_update_checkpoint_empty_content_becomes_empty_string():
         choices=[SimpleNamespace(message=SimpleNamespace(content=None))]
     )
     assert update_checkpoint(client, "m", None, []) == ""
+
+
+def test_update_checkpoint_returns_none_on_permanent_failure(monkeypatch):
+    """A proxy that fails after the retries yields None, not an exception (H3)."""
+    monkeypatch.setattr(compaction, "RETRY_DELAY", 0)
+    client = mock.MagicMock()
+    client.chat.completions.create.side_effect = RuntimeError("proxy exploded")
+    assert update_checkpoint(client, "m", None, []) is None
+    assert client.chat.completions.create.call_count == compaction.MAX_RETRY + 1
+
+
+def test_update_checkpoint_retries_transient_failure(monkeypatch):
+    """The first attempt fails, the retry succeeds."""
+    monkeypatch.setattr(compaction, "RETRY_DELAY", 0)
+    client = mock.MagicMock()
+    good = fake_client("### CHECKPOINT\nnew state")
+    client.chat.completions.create.side_effect = [
+        RuntimeError("proxy exploded"),
+        good.chat.completions.create.return_value,
+    ]
+    result = update_checkpoint(client, "m", None, [])
+    assert result == "### CHECKPOINT\nnew state"
+    assert client.chat.completions.create.call_count == 2
 
 
 # --- SessionLog --------------------------------------------------------------------------
@@ -779,22 +818,59 @@ def test_truncate_text_no_encoder_needed_but_short(monkeypatch):
     assert truncate_text("short", 100, 10, 10) == "short"
 
 
-def test_session_log_write_failure_removes_temp_file(tmp_path, monkeypatch):
-    """A failed write must not leave a half-written file behind."""
+def test_session_log_failed_append_rewrites_atomically(tmp_path, monkeypatch):
+    """A failed append falls back to the atomic full rewrite (M5)."""
     path = str(tmp_path / "session.jsonl")
     log = SessionLog(path)
-    real_replace = os.replace
 
-    def fail_fsync(fd):
-        raise OSError("disk full")
+    calls = {"n": 0}
 
-    monkeypatch.setattr(os, "fsync", fail_fsync)
-    with pytest.raises(OSError):
-        log.append({"type": "message"})
-    # The temp file was cleaned up and the target was never written.
-    assert not os.path.exists(path)
-    assert os.listdir(tmp_path) == []
-    assert real_replace is os.replace
+    def fail_first_fsync(fd):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(os, "fsync", fail_first_fsync)
+    # The first append: the plain write fails, the atomic rewrite succeeds.
+    log.append(
+        {"type": "message", "role": "user", "message": {"role": "user", "content": "a"}}
+    )
+    assert len(log.events()) == 1
+    # The file was rewritten atomically and holds the event.
+    assert len(replay_messages(path)) == 1
+    # Later appends use the plain write again.
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    log.append(
+        {"type": "message", "role": "user", "message": {"role": "user", "content": "b"}}
+    )
+    assert len(log.events()) == 2
+    assert len(replay_messages(path)) == 2
+
+
+def test_session_log_reopen_when_append_handle_is_gone(tmp_path, monkeypatch):
+    """A stale handle (e.g. a rotated file) is reopened and appended (L409)."""
+    path = str(tmp_path / "session.jsonl")
+    log = SessionLog(path)
+    log.append({"type": "message", "role": "user"})
+    os.close(log._fd)  # pretend the handle died underneath the log
+    monkeypatch.setattr(os, "fsync", lambda fd: 0)
+    log.append({"type": "message", "role": "user"})
+
+
+def test_session_log_lazy_handle_and_truncate_errors(tmp_path):
+    """The handle opens lazily; truncate failures keep memory consistent."""
+    path = str(tmp_path / "session.jsonl")
+    log = SessionLog(path)
+    log.append({"type": "message", "role": "user"})
+    assert log._fd is not None  # the handle is opened lazily
+    # A failing rewrite leaves the in-memory state already truncated.
+    with mock.patch.object(log, "_render", side_effect=OSError("read-only")):
+        log.truncate_from(0)
+    assert log.events() == []
+    assert log._fd is None  # an empty log holds no handle
+    # Deleting is quiet, twice.
+    log.delete()
+    log.delete()
 
 
 def test_compact_empty_summary_after_pruning_keeps_pruned(tmp_path):

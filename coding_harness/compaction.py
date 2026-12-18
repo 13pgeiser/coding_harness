@@ -34,10 +34,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
 import time
 from typing import Any
 
+from coding_harness.atomic import write_atomic
 from coding_harness.tokens import count_tokens, decode_tokens, get_encoder
 
 # Compact once the history reaches this share of the context window.
@@ -51,6 +51,13 @@ HEAVY_TOOL_TOKENS = 1024
 # Head and tail kept when a heavy old tool output is pruned.
 PRUNE_HEAD_TOKENS = 256
 PRUNE_TAIL_TOKENS = 256
+# Token threshold per message above which it is truncated for the
+# summarization transcript (the middle slice can itself be huge).
+TRANSCRIPT_MESSAGE_TOKENS = 4096
+# Retry settings for a transient failure of the summarization request
+# (mirrors coding_harness.main, which cannot be imported here).
+MAX_RETRY = 2
+RETRY_DELAY = 5.0
 # Placeholder used by guard.prune_context.
 PRUNED_PLACEHOLDER = "[... earlier tool output pruned ...]"
 # Marker of pruned (head + tail) tool outputs.
@@ -237,32 +244,43 @@ def prune_tool_outputs(messages: list, upto: int) -> int:
 
 
 def transcript_of(messages: list) -> str:
-    """Flat transcript of messages for the summarization prompt."""
+    """Flat transcript of messages for the summarization prompt.
+
+    Heavy messages are truncated (head + tail), so the transcript of the
+    middle slice can never exceed the summarization model's context just
+    because the very messages it summarizes are huge.
+    """
     lines = []
     for message in messages:
         role = str(message.get("role", "?"))
         content = message.get("content")
         if not isinstance(content, str):
             content = ""
+        if count_tokens(content) > TRANSCRIPT_MESSAGE_TOKENS:
+            content = truncate_text(content, TRANSCRIPT_MESSAGE_TOKENS, 1024, 1024)
         line = f"{role.upper()}: {content}"
         for call in message.get("tool_calls") or []:
             function = call.get("function") or {}
-            line += (
-                f" [tool_call {function.get('name', '')}"
-                f"({function.get('arguments', '')})]"
-            )
+            arguments = str(function.get("arguments", ""))
+            if count_tokens(arguments) > TRANSCRIPT_MESSAGE_TOKENS:
+                arguments = truncate_text(
+                    arguments, TRANSCRIPT_MESSAGE_TOKENS, 1024, 1024
+                )
+            line += f" [tool_call {function.get('name', '')}({arguments})]"
         lines.append(line)
     return "\n".join(lines)
 
 
 def update_checkpoint(
     client, model: str, previous_summary: str | None, new_turns: list
-) -> str:
+) -> str | None:
     """Merge the previous checkpoint with new turns via a stateless call.
 
     The previous checkpoint (if one exists) is passed along, so repeated
     compactions produce rolling updates instead of losing old context.
-    Returns the updated checkpoint markdown (empty for an empty reply).
+    Returns the updated checkpoint markdown (empty for an empty reply),
+    or None when the call failed permanently (after the retries): a
+    transient proxy failure must not crash the whole run.
     """
     transcript = transcript_of(new_turns)
     user_payload = (
@@ -271,37 +289,27 @@ def update_checkpoint(
         "### NEW CONVERSATION TURNS TO MERGE:\n"
         f"{transcript}"
     )
-    response = client.chat.completions.create(
-        model=model,
-        temperature=0.0,  # deterministic: prevent creative drift
-        messages=[
-            {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
-            {"role": "user", "content": user_payload},
-        ],
-    )
-    message = response.choices[0].message
-    content = getattr(message, "content", None)
-    return content if isinstance(content, str) else ""
+    for attempt in range(MAX_RETRY + 1):
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                temperature=0.0,  # deterministic: prevent creative drift
+                messages=[
+                    {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_payload},
+                ],
+            )
+        except Exception:  # noqa: BLE001 - any request failure is retried
+            if attempt >= MAX_RETRY:
+                return None
+            time.sleep(RETRY_DELAY)
+            continue
+        message = response.choices[0].message
+        content = getattr(message, "content", None)
+        return content if isinstance(content, str) else ""
 
 
 # --- session log ----------------------------------------------------------------------
-
-
-def _write_atomic(path: str, content: str) -> None:
-    """Write a file atomically: a temp file is written first, then renamed."""
-    directory = os.path.dirname(os.path.abspath(path)) or "."
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=directory, delete=False
-    ) as f:
-        tmp_path = f.name
-        try:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        except BaseException:
-            os.unlink(tmp_path)
-            raise
-    os.replace(tmp_path, path)
 
 
 def replay_messages(path: str) -> list[dict]:
@@ -336,16 +344,20 @@ class SessionLog:
 
     Each line tags one event by ``type`` (``message``, ``compaction``,
     ``prune``, ...), so the exchanges of a session can be replayed and
-    the compaction points inspected. The log is written atomically.
+    the compaction points inspected. New events are appended with a
+    single ``write`` + ``flush`` (cheap even for marathon sessions); a
+    failed append triggers an atomic rewrite of the whole log, so a
+    transient write failure never leaves a half-written file behind.
 
     When the file already exists (a resumed session), the previously
-    logged events are loaded; the whole file is rewritten on every append,
-    so they would otherwise be duplicated.
+    logged events are loaded into memory and appended after them, so
+    they would otherwise be duplicated.
     """
 
     def __init__(self, path: str):
         self.path = path
         self._events: list[dict] = []
+        self._fd: int | None = None
         self.load()
 
     def load(self) -> None:
@@ -368,7 +380,36 @@ class SessionLog:
     def append(self, event: dict) -> None:
         record = {"ts": time.time(), **event}
         self._events.append(record)
-        _write_atomic(self.path, "".join(json.dumps(e) + "\n" for e in self._events))
+        line = json.dumps(record) + "\n"
+        try:
+            self._append_line(line)
+        except OSError:
+            # The append failed (e.g. the file was replaced underneath
+            # us): rebuild the whole log atomically instead.
+            self._close_handle()
+            write_atomic(self.path, self._render(), private=True)
+            self._open_handle()
+
+    def _append_line(self, line: str) -> None:
+        """Append one JSON line (open once, write + flush)."""
+        if self._fd is None:
+            self._fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.write(self._fd, line.encode("utf-8"))
+        os.fsync(self._fd)
+
+    def _open_handle(self) -> None:
+        self._fd = os.open(self.path, os.O_WRONLY | os.O_APPEND, 0o600)
+
+    def _close_handle(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
+    def _render(self) -> str:
+        return "".join(json.dumps(e) + "\n" for e in self._events)
 
     def log_message(self, message: dict) -> None:
         """Log one conversation message, tagged by its role."""
@@ -388,8 +429,25 @@ class SessionLog:
         """Events after the compaction at ``compaction_index`` (-1: from start)."""
         return self._events[compaction_index + 1 :]
 
+    def truncate_from(self, index: int) -> None:
+        """Drop every event from ``index`` on and rewrite the file atomically.
+
+        Used when a resumed session stops replaying: the old events have
+        already been replayed, so keeping them would duplicate them in
+        the session log (and in the next replay).
+        """
+        del self._events[index:]
+        self._close_handle()
+        try:
+            write_atomic(self.path, self._render(), private=True)
+        except OSError:
+            return
+        if self._events:
+            self._open_handle()
+
     def delete(self) -> None:
         """Remove the session file (and reset the in-memory events)."""
+        self._close_handle()
         try:
             os.unlink(self.path)
         except FileNotFoundError:
@@ -495,8 +553,10 @@ class Compactor:
         summary = update_checkpoint(
             self.client, self.model, self.previous_summary, middle
         )
-        if not summary.strip():
-            # An empty checkpoint would lose information: keep the history.
+        if summary is None or not summary.strip():
+            # The summarization failed permanently (None) or came back
+            # empty: either way, replacing the history would lose
+            # information. Keep it (with the pruned outputs, if any).
             return pruned > 0
 
         # Replace the history with

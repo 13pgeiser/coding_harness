@@ -257,7 +257,7 @@ def test_oscillation_uses_file_hash_by_default(tmp_path):
 
 
 def test_hash_file_missing_returns_none(tmp_path):
-    assert guard._hash_file_default(str(tmp_path / "nope")) is None
+    assert guard.hash_file(str(tmp_path / "nope")) is None
 
 
 # --- LoopGuard: error signature tracking --------------------------------------
