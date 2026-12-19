@@ -579,6 +579,10 @@ class Compactor:
             # messages: the history is all critical context.
             return False
 
+        # Local estimate before pruning: used to translate the pruning
+        # reduction into the proxy's scale (see below).
+        local_before = estimate_tokens(messages)
+
         # Prune heavy tool outputs in the older messages first: often the
         # history fits into the budget without any summarization.
         pruned = prune_tool_outputs(messages, recent_start)
@@ -592,9 +596,33 @@ class Compactor:
             )
 
         # Heavy tool outputs pruned: the history may fit into the budget now.
-        tokens = current_tokens(messages, None)
-        if not self.should_compact(tokens):
+        #
+        # The local tiktoken estimate UNDERESTIMATES the real request size:
+        # it excludes the system prompt, the tools definition and the
+        # per-message encoding overhead, while the proxy value (the
+        # server's exact prompt_tokens) includes all of it. Checking only
+        # the local estimate can therefore declare the history "in budget"
+        # while the next request still exceeds the window (HTTP 400), which
+        # kills the run. The pruning reduction is translated into the
+        # proxy's scale so the post-prune check uses the authoritative
+        # measure whenever the proxy value is consistent with the local
+        # estimate (a reasonable, bounded overhead). An implausibly large
+        # gap means the proxy value does not describe this history, and the
+        # local estimate is trusted instead.
+        local_after = estimate_tokens(messages)
+        reduced = local_before - local_after
+        estimated = local_after
+        if prompt_tokens is not None:
+            overhead = prompt_tokens - local_before
+            limit = self.max_context or 0
+            # A consistent proxy value differs from the local estimate by a
+            # bounded overhead (system prompt + tools + encoding). Anything
+            # beyond half the window is not this history's overhead.
+            if limit and overhead <= limit // 2:
+                estimated = prompt_tokens - reduced
+        if not self.should_compact(estimated) and not self.should_compact(local_after):
             return pruned > 0
+        tokens = max(estimated, local_after)
 
         # Summarize the middle slice (everything before the recent messages,
         # after the protected head). The summarization call itself must fit

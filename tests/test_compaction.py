@@ -1001,3 +1001,112 @@ def test_compact_chunked_summarization_survives_oversized_slice(tmp_path):
     assert messages[-1]["role"] == "assistant"  # recent messages kept
     # The checkpoint is persisted for the next compaction.
     assert c.previous_summary == "## Primary Goal\nbig session"
+
+
+# --- regression: the proxy-vs-local underestimate (failing session) ----------------
+
+
+def test_compact_summarizes_when_proxy_still_over_budget(tmp_path):
+    """Regression of the failing session.
+
+    The local tiktoken estimate underestimates the real request size: it
+    excludes the system prompt, the tools definition and the per-message
+    encoding overhead, while the proxy value (the server's exact
+    prompt_tokens) includes all of it. When the proxy value is over the
+    budget but the post-prune local estimate is under it, pruning alone
+    must NOT be treated as sufficient - the next request would still
+    exceed the window (HTTP 400) and kill the run. The compaction must
+    summarize instead.
+    """
+    c = make_compactor(tmp_path, max_context=262144, keep_recent=4)
+    # ~1000-token tool messages, just below the heavy-prune threshold, so
+    # pruning reduces nothing. The local estimate stays under the budget
+    # while the proxy value (local + overhead) is over it.
+    chunk = "a" * 8000
+    messages = [msg("system", "sys prompt"), msg("user", "the goal")]
+    for i in range(200):
+        messages.append(msg("assistant", tool_calls=[tool_call(f"a{i}")]))
+        messages.append(msg("tool", chunk, tool_call_id=f"a{i}"))
+
+    local = estimate_tokens(messages)
+    threshold = 262144 * 0.8
+    assert local < threshold  # the local estimate is under the budget
+    # A proxy value just over the threshold: consistent with the local
+    # estimate plus a modest, realistic overhead.
+    proxy = threshold + 1
+    assert proxy - local <= 262144 // 2  # overhead is consistent
+
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs["messages"])
+        return fake_completion("## Primary Goal\nrecovered")
+
+    c.client.chat.completions.create.side_effect = create
+    assert c.compact(messages, proxy) is True
+    # Summarization happened: the middle was replaced by a checkpoint.
+    assert calls, "summarization must run when the proxy is over budget"
+    assert any(
+        "compacted into this checkpoint" in str(m.get("content"))
+        for m in messages
+    )
+    assert c.previous_summary == "## Primary Goal\nrecovered"
+
+
+def test_compact_prune_still_sufficient_when_proxy_consistent(tmp_path):
+    """The prune-only fast path is preserved when the proxy value agrees
+    with the local estimate: pruning alone brings the history into budget
+    and no LLM call is made."""
+    c = make_compactor(tmp_path, max_context=100000)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", None, tool_calls=[tool_call()]),
+        msg("tool", heavy(), tool_call_id="c1"),
+        msg("assistant", "a"),
+        msg("user", "b"),
+    ]
+    local_before = estimate_tokens(messages)
+    # A proxy value consistent with the local estimate + a small, realistic
+    # overhead. It must be over the 80% threshold for compaction to trigger,
+    # so the local estimate is padded up to a realistic level.
+    overhead = 4000
+    # Build a history whose local estimate + overhead is over the threshold.
+    big = [msg("system", "sys"), msg("user", "goal")]
+    for i in range(60):
+        big.append(msg("assistant", None, tool_calls=[tool_call(f"a{i}")]))
+        big.append(msg("tool", heavy(), tool_call_id=f"a{i}"))
+    local_big = estimate_tokens(big)
+    proxy = local_big + overhead
+    assert proxy > 100000 * 0.8  # over the threshold: compaction triggers
+    assert proxy - local_big <= 100000 // 2  # consistent overhead
+    calls = []
+    c.client.chat.completions.create.side_effect = lambda **kw: calls.append(kw)
+    assert c.compact(big, proxy) is True
+    # Pruning reduced the heavy outputs and that was enough: no LLM call.
+    assert calls == []
+    assert any("pruned" in str(m.get("content")) for m in big if m["role"] == "tool")
+
+
+def test_compact_inconsistent_proxy_falls_back_to_local(tmp_path):
+    """A proxy value wildly inconsistent with the local estimate (an
+    overhead beyond half the window) does not describe this history, so
+    the local estimate is trusted and the prune-only path is preserved."""
+    c = make_compactor(tmp_path, max_context=100000)
+    # A history with removable middle messages so compaction can proceed.
+    messages = [msg("system", "sys"), msg("user", "goal")]
+    for i in range(20):
+        messages.append(msg("assistant", None, tool_calls=[tool_call(f"a{i}")]))
+        messages.append(msg("tool", heavy(), tool_call_id=f"a{i}"))
+    messages.append(msg("assistant", "a"))
+    messages.append(msg("user", "b"))
+    # An absurd proxy value (far above any plausible overhead): the local
+    # estimate after pruning is under budget, so no summarization.
+    proxy = 10**6
+    calls = []
+    c.client.chat.completions.create.side_effect = lambda **kw: calls.append(kw)
+    # needs_compaction(10**6, 100000) is True (margin huge), compaction
+    # triggers, but the inconsistent proxy is ignored in the post-prune
+    # check, so pruning alone suffices.
+    assert c.compact(messages, proxy) is True
+    assert calls == []
