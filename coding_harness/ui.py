@@ -86,12 +86,16 @@ def render_diff(old: str, new: str, title: str) -> Panel:
 def reasoning_panel(text: str) -> Panel:
     """Orange/yellow panel showing the latest reasoning lines.
 
-    Only the last lines that fit into the terminal window are kept, so the
-    box keeps scrolling with the live reasoning stream.
+    The reasoning lines are shown as they arrive (they are never re-wrapped,
+    so no word is split across lines); only the last lines that fit into
+    the terminal window are kept, so the box scrolls smoothly with the
+    growing stream instead of jumping around. A dim hint marks that more
+    content is (or was) above the visible window.
     """
-    lines, hidden = tail_lines(text.splitlines(), max(1, CONSOLE.height - 6))
+    max_lines = max(1, CONSOLE.height - 6)
+    lines, hidden = tail_lines(text.splitlines(), max_lines)
     body = Text("\n".join(lines), style="orange1")
-    if hidden:
+    if hidden > 0:
         body = Text.assemble(
             (f"[... {hidden} earlier line(s) hidden]\n", "dim orange1"), body
         )
@@ -175,22 +179,36 @@ class ElapsedSpinner:
         self._live: Live | None = None
         self._thread: threading.Thread | None = None
         self._started_at = 0.0
+        # One spinner instance for the whole run: its frame phase is anchored
+        # at the first render, so the animation actually advances between
+        # refreshes (a fresh instance per update would always render its
+        # first frame and the spinner would never appear to spin).
+        self._spinner: Spinner | None = None
 
     def _text(self) -> str:
         return f"{self._message} ({time.monotonic() - self._started_at:.1f}s)"
 
+    def _renderable(self):
+        """The spinner with the current elapsed time (frame keeps spinning)."""
+        if self._spinner is None:
+            self._spinner = Spinner("dots", self._text(), style="cyan")
+        else:
+            self._spinner.update(text=self._text())
+        return self._spinner
+
     def _tick(self) -> None:
         while not self._stop.wait(self._interval):
             if self._live is not None:
-                self._live.update(Spinner("dots", self._text(), style="cyan"))
+                self._live.update(self._renderable())
 
     def start(self) -> None:
         if self._live is not None:
             return
         self._stop.clear()
         self._started_at = time.monotonic()
+        self._spinner = None
         self._live = Live(
-            Spinner("dots", self._text(), style="cyan"),
+            self._renderable(),
             console=self._console,
             refresh_per_second=10,
         )

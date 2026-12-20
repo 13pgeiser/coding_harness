@@ -33,6 +33,9 @@ from coding_harness.ui import ToolOutput
 CLIENT_TIMEOUT = 60.0
 # Name of the session file the conversation exchanges are logged to.
 SESSION_FILE = ".coding_harness_session.jsonl"
+# Pause (seconds) after the "not inside a Docker container" warning banner,
+# so the red warning is actually noticeable before the run starts.
+DOCKER_WARNING_DELAY = 3.0
 
 
 # 3. Streaming and tool execution
@@ -708,6 +711,9 @@ def main() -> None:
 
         if not is_docker():
             ui.CONSOLE.print(ui.docker_banner())
+            # Small deliberate pause so the red warning stands out and the
+            # user can abort before commands run directly on the host.
+            time.sleep(DOCKER_WARNING_DELAY)
         ui.CONSOLE.print(prompt)
 
         messages = [

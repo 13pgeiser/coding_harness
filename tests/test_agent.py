@@ -814,11 +814,14 @@ def test_main_warns_outside_docker(capsys):
         mock.patch("coding_harness.main.OpenAI") as openai,
         mock.patch("coding_harness.main.run_agent"),
         mock.patch("coding_harness.main.is_docker", return_value=False),
+        mock.patch("coding_harness.main.time.sleep") as sleep,
     ):
         client = openai.return_value
         client.models.list.return_value = mock.MagicMock(data=models)
         main()
     assert "WARNING: not running inside a Docker container" in capsys.readouterr().out
+    # The banner is followed by a short, noticeable delay before the run.
+    sleep.assert_called_once_with(3.0)
 
 
 def test_main_no_banner_inside_docker(capsys):
@@ -829,11 +832,14 @@ def test_main_no_banner_inside_docker(capsys):
         mock.patch("coding_harness.main.OpenAI") as openai,
         mock.patch("coding_harness.main.run_agent"),
         mock.patch("coding_harness.main.is_docker", return_value=True),
+        mock.patch("coding_harness.main.time.sleep") as sleep,
     ):
         client = openai.return_value
         client.models.list.return_value = mock.MagicMock(data=models)
         main()
     assert "not running inside a Docker container" not in capsys.readouterr().out
+    # Inside Docker there is no warning, hence no delay either.
+    sleep.assert_not_called()
 
 
 # --- prompt handling ---------------------------------------------------------

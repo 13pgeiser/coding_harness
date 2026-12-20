@@ -1047,8 +1047,7 @@ def test_compact_summarizes_when_proxy_still_over_budget(tmp_path):
     # Summarization happened: the middle was replaced by a checkpoint.
     assert calls, "summarization must run when the proxy is over budget"
     assert any(
-        "compacted into this checkpoint" in str(m.get("content"))
-        for m in messages
+        "compacted into this checkpoint" in str(m.get("content")) for m in messages
     )
     assert c.previous_summary == "## Primary Goal\nrecovered"
 
@@ -1058,15 +1057,6 @@ def test_compact_prune_still_sufficient_when_proxy_consistent(tmp_path):
     with the local estimate: pruning alone brings the history into budget
     and no LLM call is made."""
     c = make_compactor(tmp_path, max_context=100000)
-    messages = [
-        msg("system", "sys"),
-        msg("user", "goal"),
-        msg("assistant", None, tool_calls=[tool_call()]),
-        msg("tool", heavy(), tool_call_id="c1"),
-        msg("assistant", "a"),
-        msg("user", "b"),
-    ]
-    local_before = estimate_tokens(messages)
     # A proxy value consistent with the local estimate + a small, realistic
     # overhead. It must be over the 80% threshold for compaction to trigger,
     # so the local estimate is padded up to a realistic level.
