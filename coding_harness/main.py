@@ -18,6 +18,12 @@ from coding_harness.compaction import (
 )
 from coding_harness.guard import LoopGuard
 from coding_harness.guard import tools_parameter as guard_tools_parameter
+from coding_harness.interrupt import (
+    InterruptListener,
+    InterruptRequest,
+    ask_interruption,
+    key_hint,
+)
 from coding_harness.retry import retry_request as _retry_request
 from coding_harness.tools import (
     SHELL_TIMEOUT,
@@ -60,21 +66,42 @@ def _iter_completion_stream(client, model: str, messages: list, tools_list=None)
 
 
 def _stream_completion(
-    client, model: str, messages: list, deadline: float | None = None, tools_list=None
+    client,
+    model: str,
+    messages: list,
+    deadline: float | None = None,
+    tools_list=None,
+    interrupt: InterruptRequest | None = None,
+    on_interrupt=None,
 ):
     """Stream one completion, rendering reasoning and the reply live.
 
-    Returns ``(content, tool_calls, prompt_tokens)`` where ``tool_calls`` is
-    a list of assembled assistant tool-call dicts. If ``deadline`` (a
+    Returns ``(content, tool_calls, prompt_tokens)`` where ``tool_calls``
+    is a list of assembled assistant tool-call dicts. If ``deadline`` (a
     ``time.monotonic()`` value) passes while streaming, the step is
     cancelled with a ``TimeoutError``.
+
+    When ``interrupt`` is given, every chunk checks whether the interrupt
+    key was pressed (the listener queues the request); once queued, the
+    step keeps streaming to completion - the queued follow-up continues
+    the conversation after the step - but the press is reported so the
+    caller can stop the run right after this step. ``on_interrupt`` (when
+    given) is called once per press so the caller can ask for the follow-up
+    context as soon as the safe point arrives.
     """
     reasoning = ""
     content = ""
     tool_calls: dict[int, dict] = {}
     prompt_tokens = None
+    interrupted = False
+    press_reported = False
 
-    spinner = ui.ElapsedSpinner("Waiting for model")
+    hint = (
+        (lambda message: ui.interrupt_hint(key_hint()))
+        if interrupt is not None and key_hint() is not None
+        else None
+    )
+    spinner = ui.ElapsedSpinner("Waiting for model", hint=hint)
     spinner.start()
     reasoning_live = ui.LiveUpdate(ui.reasoning_panel)
     content_live: ui.LiveUpdate | None = None
@@ -84,6 +111,20 @@ def _stream_completion(
         for chunk in stream:
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError("step timeout exceeded")
+            if interrupt is not None and not press_reported and interrupt.pending:
+                # The interrupt key was pressed: this step still runs to
+                # completion, but the run stops right after it so the
+                # queued follow-up can continue the conversation. The
+                # follow-up context is asked at the next safe point, not
+                # here (a prompt during the stream would tangle with the
+                # live output).
+                interrupted = True
+                press_reported = True
+                ui.CONSOLE.print(
+                    "[yellow]Interrupt queued: the run stops after this step.[/yellow]"
+                )
+                if on_interrupt is not None:
+                    on_interrupt()
             if chunk.usage is not None:
                 prompt_tokens = chunk.usage.prompt_tokens
             for choice in chunk.choices or []:
@@ -129,7 +170,18 @@ def _stream_completion(
             content_live.stop()
 
     assembled = [tool_calls[i] for i in sorted(tool_calls)]
-    return content or None, assembled, prompt_tokens
+    return content or None, assembled, prompt_tokens, interrupted
+
+
+def _trigger_interrupt(request: InterruptRequest) -> None:
+    """Handle one interrupt key press from the background listener.
+
+    The press is only *queued* - the follow-up context is asked at the
+    next safe point (between steps), never in the middle of the
+    streaming step, so the typed prompt never races against the live
+    output.
+    """
+    request.request("")
 
 
 def _run_tool_call(
@@ -138,6 +190,8 @@ def _run_tool_call(
     deadline: float | None = None,
     loop_guard: guard_module.LoopGuard | None = None,
     session_log: SessionLog | None = None,
+    interrupt: InterruptRequest | None = None,
+    on_interrupt=None,
 ) -> guard_module.LoopAction | None:
     """Execute one assistant tool call and feed the result back into messages.
 
@@ -145,11 +199,26 @@ def _run_tool_call(
     cancelled; if it has already passed, the tool is not started at all.
     The elapsed duration of the step is reported back to the model.
 
+    ``interrupt`` (when given) is checked before the tool starts: a
+    pending interrupt from an earlier tool call of the same step stops
+    the step at the next safe point instead of starting another tool.
+
     ``loop_guard`` (the referee) checks the call for loops *before*
     execution: when a loop is detected, the call is blocked and the tool
     message carries the intervention instead of the tool result. The
     detected LoopAction is returned (None when the tool ran normally).
     """
+    if interrupt is not None and interrupt.pending:
+        # An interrupt was queued during an earlier tool of this step:
+        # the step stops here (before starting the next tool), so the
+        # queued follow-up can continue the conversation.
+        ui.CONSOLE.print(
+            "[yellow]Interrupt queued: the step stops here; the queued "
+            "message continues the conversation.[/yellow]"
+        )
+        if on_interrupt is not None:
+            on_interrupt()
+        return None
     name = tool_call["function"]["name"]
     arguments = tool_call["function"]["arguments"]
     ui.CONSOLE.print(f"{name}({arguments})", markup=False)
@@ -214,6 +283,28 @@ def _run_tool_call(
     return action
 
 
+def _ask_pending_context(interrupt: InterruptRequest | None) -> None:
+    """Ask for the follow-up context of a queued key press, once.
+
+    Called at the next safe point after a press (between steps): with a
+    usable terminal the extra context is asked right there (an empty
+    reply is fine - the press then only stops the run); without a
+    terminal (a piped stdin) the request stays queued silently.
+    """
+    # Only a press that has not been answered yet needs the prompt; a
+    # run without a press (or an already-answered one) stays silent.
+    if interrupt is None or interrupt.answered or not interrupt.pending:
+        return
+    try:
+        interactive = sys.stdin.isatty()
+    except (OSError, ValueError, AttributeError):
+        interactive = False
+    if interactive:
+        ask_interruption(interrupt)
+    else:
+        interrupt.ask_context()
+
+
 def _show_summary(summary: str) -> None:
     """Display the complete compaction checkpoint in a rich box."""
     ui.CONSOLE.print(ui.compaction_panel(summary))
@@ -228,6 +319,7 @@ def run_agent(
     step_timeout: float = 1800.0,
     loop_guard: guard_module.LoopGuard | None = None,
     compactor: Compactor | None = None,
+    interrupt: InterruptRequest | None = None,
 ) -> None:
     """Run the agent until the model stops calling tools.
 
@@ -244,6 +336,14 @@ def run_agent(
     model request the history is measured against the token budget and
     compacted (heavy tool outputs pruned, older turns summarized) when it
     is about to exceed the context window.
+
+    ``interrupt`` (an :class:`~coding_harness.interrupt.InterruptRequest`)
+    makes the run stoppable: the current step always finishes, then the
+    run returns without asking for the follow-up prompt (the queued
+    message - if any - continues the conversation via the caller). A key
+    press queued during the step is asked for its follow-up context at
+    the next safe point (via ``interrupt.ask_context``), so the prompt
+    never races against the live streaming output.
     """
     step = 0
     context_tokens: int | None = None
@@ -294,9 +394,10 @@ def run_agent(
         ui.CONSOLE.print(f"[bold cyan]{title}[/bold cyan]")
 
         cancelled = False
+        interrupted = False
         try:
-            content, tool_calls, prompt_tokens = _stream_completion(
-                client, model, messages, deadline, tools_list
+            content, tool_calls, prompt_tokens, interrupted = _stream_completion(
+                client, model, messages, deadline, tools_list, interrupt
             )
         except TimeoutError:
             cancelled = True
@@ -327,6 +428,17 @@ def run_agent(
 
             # If the model didn't call a tool, it's finished and replying to the user
             if not tool_calls:
+                if interrupted:
+                    # An interrupt was queued during this text-only step:
+                    # ask for the follow-up context now (the safe point
+                    # between steps), then stop the run here so the queued
+                    # message can continue the conversation.
+                    _ask_pending_context(interrupt)
+                    ui.CONSOLE.print(
+                        "[yellow]Stopped after this step; the queued message "
+                        "continues the conversation.[/yellow]"
+                    )
+                    return
                 if loop_guard is not None and loop_guard.reflection_required():
                     # The text-only reflection arrived: editing is allowed
                     # again from the next step on.
@@ -334,7 +446,10 @@ def run_agent(
                 ui.CONSOLE.print("[bold green]Done.[/bold green]")
                 return
 
-            # Execute every tool the model requested, until the step deadline
+            # Execute every tool the model requested, until the step
+            # deadline. A pending interrupt (queued mid-step) stops the
+            # step at the next tool boundary: the tools already run are
+            # kept, no further tool starts.
             actions: list[guard_module.LoopAction] = []
             for tool_call in tool_calls:
                 if time.monotonic() > deadline:
@@ -346,9 +461,14 @@ def run_agent(
                     deadline,
                     loop_guard,
                     compactor.session_log if compactor else None,
+                    interrupt,
+                    on_interrupt=lambda: _ask_pending_context(interrupt),
                 )
                 if action is not None:
                     actions.append(action)
+                if interrupt is not None and interrupt.pending:
+                    interrupted = True
+                    break
             if actions and not cancelled:
                 if loop_guard is not None:
                     for action in actions:
@@ -356,6 +476,18 @@ def run_agent(
                 _apply_loop_intervention(messages, actions)
             if time.monotonic() > deadline:
                 cancelled = True
+
+        if interrupted:
+            # The interrupt key was pressed during this step: the step
+            # itself has finished, so the follow-up context is asked now
+            # (the safe point) and the run stops here - the queued
+            # follow-up (if any) continues the conversation.
+            _ask_pending_context(interrupt)
+            ui.CONSOLE.print(
+                "[yellow]Stopped after this step; the queued message "
+                "continues the conversation.[/yellow]"
+            )
+            return
 
         if cancelled:
             duration = time.monotonic() - step_start
@@ -468,7 +600,7 @@ def _ask_multiline(prompt: str) -> str:
     lines: list[str] = []
     while True:
         try:
-            line = input(prompt if not lines else "... ")
+            line = input(prompt if not lines else "  ")
         except EOFError:
             break
         if not line:
@@ -480,7 +612,7 @@ def _ask_multiline(prompt: str) -> str:
 def _ask_prompt() -> str:
     """Get the initial prompt: --prompt, interactive input, or TASK.md."""
     if sys.stdin.isatty():
-        return _ask_multiline("prompt (empty line to finish):")
+        return _ask_multiline("prompt: ")
     data = sys.stdin.read()
     if data.strip():
         return data
@@ -623,6 +755,16 @@ def resume_session(
     return messages
 
 
+def _ask_followup() -> str | None:
+    """Wait for the next follow-up prompt; None when stdin is closed."""
+    try:
+        return input("> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    except OSError:
+        return None
+
+
 def main() -> None:
     args = parse_args()
 
@@ -685,6 +827,14 @@ def main() -> None:
     initial_messages: list | None = None
     task_md = os.path.exists("TASK.md")
     extra = ""
+    interrupt = InterruptRequest()
+    # One listener serves the whole session. It is armed (cbreak mode on,
+    # on this thread - a background setup would race against the first
+    # key press and SIGINT-abort the run) around every phase where an
+    # interrupt is possible, and disarmed whenever the terminal is needed
+    # normally (prompts, questions, exit).
+    listener = InterruptListener(interrupt, lambda raw: _trigger_interrupt(interrupt))
+    listener.start()
     if session_log is not None:
         initial_messages = resume_session(path, args.exit, session_log)
     if initial_messages is not None:
@@ -715,6 +865,9 @@ def main() -> None:
             # user can abort before commands run directly on the host.
             time.sleep(DOCKER_WARNING_DELAY)
         ui.CONSOLE.print(prompt)
+        # The run starts right away (TASK.md mode): arm the interrupt
+        # keys before the first model request goes out.
+        listener.arm()
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -724,27 +877,77 @@ def main() -> None:
             session_log.log_message(messages[0])
             session_log.log_message(messages[1])
     compactor = Compactor(client, model, max_context, session_log=session_log)
-    run_agent(
-        client,
-        model,
-        messages,
-        max_context,
-        args.step_timeout,
-        loop_guard,
-        compactor,
-    )
+    try:
+        run_agent(
+            client,
+            model,
+            messages,
+            max_context,
+            args.step_timeout,
+            loop_guard,
+            compactor,
+            interrupt=interrupt,
+        )
+    finally:
+        listener.disarm()
+
+    def _continue_with_queued_message() -> bool:
+        """Continue the conversation with the queued interrupt message.
+
+        A queued press whose follow-up context was never asked is asked
+        here (the idle prompt is the safe point); True when the press
+        carried a non-empty message that continues the conversation.
+        """
+        _ask_pending_context(interrupt)
+        pending, text = interrupt.take()
+        if not pending:
+            return False
+        if not text:
+            # An empty press only stopped the run: nothing to continue.
+            return True
+        messages.append({"role": "user", "content": text})
+        if compactor.session_log is not None:
+            compactor.session_log.log_message(messages[-1])
+        listener.arm()
+        try:
+            run_agent(
+                client,
+                model,
+                messages,
+                max_context,
+                step_timeout=args.step_timeout,
+                loop_guard=loop_guard,
+                compactor=compactor,
+                interrupt=interrupt,
+            )
+        finally:
+            listener.disarm()
+        return True
+
+    while not args.exit and interrupt.requested:
+        # The run was interrupted (Ctrl-C / ESC): continue the
+        # conversation with the queued message right away.
+        _continue_with_queued_message()
 
     # Follow-up prompts continue the same conversation (unless --exit).
     # The loop is entered when the run was interactive (TASK.md or a prompt
     # was used) or when a previous session was resumed.
     interactive = initial_messages is not None or bool(task_md or extra)
     while not args.exit and interactive:
-        try:
-            command = input("> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            break
-        if not command:
+        # A queued press (during the run or an empty one) is consumed
+        # here: its message - if any - continues the conversation
+        # instead of the idle prompt.
+        if _continue_with_queued_message():
             continue
+        listener.disarm()  # input() needs the terminal in cooked mode
+        command = _ask_followup()
+        if _continue_with_queued_message():
+            # An interrupt arrived while the prompt was shown: continue
+            # with its (possibly empty) message.
+            continue
+        if command is None:
+            # The prompt was closed (EOF): leave the loop.
+            break
         if command.startswith("/"):
             if command == "/exit":
                 break
@@ -752,21 +955,29 @@ def main() -> None:
                 f"[red]Unknown command '{command}'. Type /exit to quit.[/red]"
             )
             continue
+        if not command:
+            continue
         messages.append({"role": "user", "content": command})
-        if compactor is not None and compactor.session_log is not None:
+        if compactor.session_log is not None:
             compactor.session_log.log_message(messages[-1])
-        run_agent(
-            client,
-            model,
-            messages,
-            max_context,
-            step_timeout=args.step_timeout,
-            loop_guard=loop_guard,
-            compactor=compactor,
-        )
+        listener.arm()
+        try:
+            run_agent(
+                client,
+                model,
+                messages,
+                max_context,
+                step_timeout=args.step_timeout,
+                loop_guard=loop_guard,
+                compactor=compactor,
+                interrupt=interrupt,
+            )
+        finally:
+            listener.disarm()
 
     # A clean exit: the session file is removed (an interrupted run -
     # crash, Ctrl-C, SIGTERM - leaves it behind for the next start).
+    listener.stop()
     if session_log is not None:
         session_log.delete()
 

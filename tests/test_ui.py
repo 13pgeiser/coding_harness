@@ -178,6 +178,30 @@ def test_spinner_context_manager():
     assert spinner._live is None
 
 
+def test_spinner_with_hint_shows_both_texts():
+    """The hint is rendered next to the elapsed time (yellow)."""
+    spinner = ui.ElapsedSpinner(
+        "Waiting for model",
+        console=make_console(),
+        interval=0.01,
+        hint=lambda message: ui.interrupt_hint("Ctrl-C / ESC"),
+    )
+    spinner.start()
+    try:
+        renderable = spinner._live._renderable
+        plain = renderable.text.plain
+        assert plain.startswith("Waiting for model (")
+        assert "Ctrl-C / ESC" in plain
+        assert "stop after this step" in plain
+    finally:
+        spinner.stop()
+
+
+def test_interrupt_hint_text():
+    hint = ui.interrupt_hint("Ctrl-C / ESC")
+    assert hint == "(Ctrl-C / ESC: stop after this step to add more context)"
+
+
 # --- LiveUpdate -------------------------------------------------------------
 
 

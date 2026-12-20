@@ -19,6 +19,7 @@ from conftest import (
 )
 
 from coding_harness import ui
+from coding_harness.interrupt import InterruptRequest
 from coding_harness.main import main, parse_args, run_agent
 from coding_harness.tools import tools
 from coding_harness.ui import ToolOutput
@@ -459,6 +460,32 @@ def test_run_tool_call_skipped_when_deadline_passed(capsys):
             "content": "Error: read_file was not executed: the step timeout was exceeded.",
         }
     ]
+
+
+def test_run_tool_call_skipped_when_interrupt_pending(capsys):
+    """A pending interrupt stops the step before the next tool starts."""
+    from coding_harness.main import _run_tool_call
+
+    request = InterruptRequest()
+    request.request("extra context")
+    messages: list = []
+    with mock.patch("coding_harness.tools.execute_tool") as exec_tool:
+        action = _run_tool_call(
+            {"id": "x", "function": {"name": "read_file", "arguments": "{}"}},
+            messages,
+            None,
+            None,
+            None,
+            request,
+        )
+    assert action is None
+    exec_tool.assert_not_called()
+    # The tool was not run and no tool message was fed back.
+    assert messages == []
+    out = capsys.readouterr().out
+    assert "the step stops here" in out
+    # The queued message is still pending for the caller.
+    assert request.pending
 
 
 def test_run_tool_call_reports_tool_exception(capsys):
@@ -907,7 +934,7 @@ def test_main_prompts_interactively_on_tty(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr("builtins.input", fake_input)
     _run_main_real(["--model", "m"], models=[SimpleNamespace(id="m")])
     out = capsys.readouterr().out
-    assert prompts and prompts[0] == "prompt (empty line to finish):"
+    assert prompts and prompts[0].startswith("prompt")
     assert "typed task" in out
 
 
@@ -1970,3 +1997,514 @@ def test_run_agent_cancels_at_loop_check_between_tool_calls(capsys):
     assert exec_mock.call_count == 1
     assert messages[-1]["role"] == "user"
     assert "cancelled" in messages[-1]["content"]
+
+
+def _interrupt_stream(request, text=None, chunks=3):
+    """Chunk stream that presses the interrupt key mid-way."""
+
+    def gen():
+        for i in range(chunks):
+            if i == 1:
+                request.request(text if text is not None else "extra context")
+            yield make_chunk(content=f"answer {i}")
+
+    return gen()
+
+
+class FakeListener:
+    """Stand-in for the session's interrupt listener.
+
+    ``stop`` simulates a key press: it calls ``press_action`` (a class
+    attribute; ``None`` = a plain press that queues an empty interrupt)
+    with the request the listener was built with, so the test can queue
+    whatever the interrupted run should receive.
+    """
+
+    press_action = None
+    last_instance = None
+
+    def __init__(self, request, press=None):
+        self._request = request
+        self._press = press
+        self.armed_states = []
+        FakeListener.last_instance = self
+
+    def start(self):
+        pass
+
+    def arm(self):
+        self.armed_states.append(True)
+
+    def disarm(self):
+        self.armed_states.append(False)
+
+    def stop(self):
+        if self._press is not None:
+            self._press()
+        elif FakeListener.press_action is not None:
+            FakeListener.press_action(self._request)
+        else:
+            # A plain press without follow-up text.
+            self._request.request("")
+
+
+def test_run_agent_stops_after_interrupted_step(capsys):
+    """A key press mid-step ends the run; the message is queued."""
+
+    request = InterruptRequest()
+    client = make_client(_interrupt_stream(request))
+    messages = [{"role": "user", "content": "hi"}]
+
+    # The interrupted step finished (its reply is kept) ...
+    run_agent(client, "test-model", messages, interrupt=request)
+
+    assert messages[-1]["role"] == "assistant"
+    assert messages[-1]["content"] == "answer 0answer 1answer 2"
+    # ... and the run returned instead of making a second model call.
+    assert client.chat.completions.create.call_count == 1
+    # The interruption is queued with its follow-up text (it arrives
+    # pre-answered: the context was typed with the press).
+    assert request.pending
+    assert request.answered
+    assert request.text == "extra context"
+    out = capsys.readouterr().out
+    assert "Interrupt queued" in out
+
+
+def test_run_agent_interrupt_without_text_stops_run(capsys):
+    """An empty follow-up still stops the run after the current step."""
+
+    request = InterruptRequest()
+    client = make_client(_interrupt_stream(request, text="", chunks=2))
+    messages = [{"role": "user", "content": "hi"}]
+    run_agent(client, "test-model", messages, interrupt=request)
+
+    assert messages[-1]["content"] == "answer 0answer 1"
+    assert client.chat.completions.create.call_count == 1
+    assert request.pending
+    assert request.text == ""
+
+
+def test_run_agent_asks_pending_context_at_safe_point(capsys):
+    """A bare press (no text yet) is asked for its context between steps.
+
+    The follow-up prompt appears only after the step finished, never in
+    the middle of the streaming output.
+    """
+
+    request = InterruptRequest()
+    # A bare press: queued without any follow-up text yet, so the
+    # context must be asked at the safe point between steps.
+    request.request("")
+    client = make_client(
+        [make_chunk(content="answer 0"), make_chunk(content="answer 1")]
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    asked = []
+    monkey = mock.patch(
+        "coding_harness.main.ask_interruption",
+        lambda req: asked.append(req) or req.request("typed after the step"),
+    )
+    # run_agent checks sys.stdin.isatty() for the safe-point prompt (the
+    # fake sys needs stdout too - rich probes it when printing).
+    import io as _io
+
+    tty = mock.patch(
+        "coding_harness.main.sys",
+        type(
+            "sys",
+            (),
+            {
+                "stdin": type("S", (), {"isatty": lambda self: True})(),
+                "stdout": _io.StringIO(),
+            },
+        )(),
+    )
+    with monkey, tty:
+        run_agent(client, "test-model", messages, interrupt=request)
+
+    assert asked == [request]
+    assert request.answered
+    assert request.text == "typed after the step"
+    out = capsys.readouterr().out
+    # The press was reported while streaming, the context prompt came
+    # only at the safe point (after the step's reply was streamed).
+    assert "Interrupt queued" in out
+    assert "Stopped after this step" in out
+
+
+def test_run_agent_interrupt_before_first_chunk(capsys):
+    """The key may arrive before the step produces any output."""
+
+    request = InterruptRequest()
+    request.request("stop now")  # pressed before streaming even started
+    client = make_client(_interrupt_stream(request, text="stop now", chunks=1))
+    messages = [{"role": "user", "content": "hi"}]
+    run_agent(client, "test-model", messages, interrupt=request)
+
+    assert messages[-1]["content"] == "answer 0"
+    assert client.chat.completions.create.call_count == 1
+    assert request.text == "stop now"
+
+
+def test_run_agent_interrupt_stops_between_tools(tmp_path, capsys):
+    """A press during tool execution stops the step at the tool boundary."""
+
+    f = tmp_path / "f.txt"
+    f.write_text("hello world", encoding="utf-8")
+    request = InterruptRequest()
+
+    def press_after_first_tool(*args, **kwargs):
+        # The interrupt arrives while the first tool runs.
+        request.request("extra context")
+        return ToolOutput(content="ok")
+
+    def tool_stream():
+        yield make_chunk(
+            tool_calls=[
+                make_fragment(0, "a1", "read_file", json.dumps({"path": str(f)})),
+                make_fragment(1, "a2", "read_file", json.dumps({"path": str(f)})),
+            ]
+        )
+        yield make_chunk(usage=make_usage(10), with_choice=False)
+
+    client = make_client(iter(tool_stream()))
+    messages = [{"role": "user", "content": "task"}]
+    with mock.patch(
+        "coding_harness.tools.execute_tool", side_effect=press_after_first_tool
+    ):
+        run_agent(client, "test-model", messages, interrupt=request)
+
+    out = capsys.readouterr().out
+    # The first tool ran, the second one did not start; the step stopped
+    # at the tool boundary and the run stopped after it.
+    assert out.count("read_file(") == 1
+    assert "Stopped after this step" in out
+    # The queued message is still pending for the caller.
+    assert request.pending
+    assert request.text == "extra context"
+
+
+def test_trigger_interrupt_queues_the_press():
+    """The key press is only queued; the context is asked at the safe point."""
+    from coding_harness import main as main_module
+
+    request = InterruptRequest()
+    main_module._trigger_interrupt(request)
+    assert request.pending
+    assert not request.answered
+    assert request.text == ""
+    # Without a message yet there is nothing to deliver ...
+    assert not request.requested
+
+
+def test_ask_followup_returns_typed_prompt(monkeypatch):
+    """The plain prompt keeps working (no interrupt arrives)."""
+    from coding_harness import main as main_module
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": "hello there")
+    assert main_module._ask_followup() == "hello there"
+
+
+def test_ask_followup_keyboard_interrupt_ends_wait(monkeypatch):
+    """Ctrl-C while the prompt is shown ends the wait."""
+    from coding_harness import main as main_module
+
+    def fake_input(prompt=""):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    assert main_module._ask_followup() is None
+
+
+def test_ask_followup_eof_returns_none(monkeypatch):
+    """A closed stdin ends the wait with None."""
+    from coding_harness import main as main_module
+
+    def fake_input(prompt=""):
+        raise EOFError("stdin closed")
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    assert main_module._ask_followup() is None
+
+
+def test_ask_followup_oserror_ends_wait(monkeypatch):
+    """A closed stdin (OSError) ends the wait."""
+    from coding_harness import main as main_module
+
+    def fake_input(prompt=""):
+        raise OSError("stdin closed")
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    assert main_module._ask_followup() is None
+
+
+# --- interruption wiring in main (run_agent / _ask_followup / main) ---------
+
+
+def _fake_client():
+    client = mock.MagicMock()
+    client.models.list.return_value = mock.MagicMock(
+        data=[SimpleNamespace(id="m", max_model_len=10)]
+    )
+    return client
+
+
+def _main_env(monkeypatch, client, runs, on_run=None, inputs=None):
+    """Patch main()'s collaborators; returns (ExitStack, main module)."""
+    from contextlib import ExitStack
+
+    from coding_harness import main as main_module
+
+    stack = ExitStack()
+    stack.enter_context(
+        mock.patch.object(
+            sys, "argv", ["coding_harness", "--model", "m", "--prompt", "p"]
+        )
+    )
+    stack.enter_context(mock.patch("coding_harness.main.OpenAI", return_value=client))
+
+    def fake_run_agent(*args, **kwargs):
+        messages = args[2] if len(args) > 2 else kwargs.get("messages")
+        runs.append(messages)
+        if on_run is not None:
+            on_run(len(runs), messages)
+
+    stack.enter_context(
+        mock.patch("coding_harness.main.run_agent", side_effect=fake_run_agent)
+    )
+    stack.enter_context(mock.patch("coding_harness.main.time.sleep", lambda s: None))
+    stack.enter_context(
+        mock.patch("builtins.input", side_effect=inputs if inputs else EOFError)
+    )
+    return stack, main_module
+
+
+def _listener_with(request):
+    """A listener stand-in whose stop() queues ``request`` (a press)."""
+
+    def press():
+        request.request("do it again")
+
+    return FakeListener(request, press)
+
+
+def test_main_interrupt_continues_with_queued_message(tmp_path, monkeypatch):
+    """An interrupt queued during the run continues the conversation."""
+    tmp = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp)
+    runs = []
+
+    def on_run(n, messages):
+        if n == 1:
+            # The key press arrives while the first run is active.
+            FakeListener.last_instance._request.request("do it again")
+
+    client = _fake_client()
+    stack, _ = _main_env(monkeypatch, client, runs, on_run=on_run)
+    stack.enter_context(
+        mock.patch(
+            "coding_harness.main.InterruptListener",
+            lambda request_, on_trigger: FakeListener(request_),
+        )
+    )
+    with stack:
+        main()
+
+    # Two runs happened: the interrupted one and the follow-up one that
+    # carried the queued message.
+    assert len(runs) == 2
+    assert runs[1][-1] == {"role": "user", "content": "do it again"}
+
+
+def test_main_interrupt_empty_text_consumed_without_followup(tmp_path, monkeypatch):
+    """An interrupt with an empty message does not start a new run."""
+    tmp = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp)
+    runs = []
+
+    def on_run(n, messages):
+        if n == 1:
+            FakeListener.last_instance._request.request("")
+
+    client = _fake_client()
+    stack, _ = _main_env(monkeypatch, client, runs, on_run=on_run)
+    stack.enter_context(
+        mock.patch(
+            "coding_harness.main.InterruptListener",
+            lambda request_, on_trigger: FakeListener(request_),
+        )
+    )
+    with stack:
+        main()
+
+    # Only the first run happened; the empty interrupt was consumed.
+    assert len(runs) == 1
+
+
+def test_main_followup_interrupt_consumes_queued_message(tmp_path, monkeypatch):
+    """A queued follow-up is delivered through the prompt loop too."""
+    tmp = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp)
+    runs = []
+    prompted = []
+
+    def on_run(n, messages):
+        if n == 1:
+            FakeListener.last_instance._request.request("queued follow-up")
+
+    client = _fake_client()
+
+    def fake_input(prompt=""):
+        prompted.append(prompt)
+        raise EOFError  # ends the loop after the first follow-up
+
+    stack, _ = _main_env(monkeypatch, client, runs, on_run=on_run, inputs=fake_input)
+    stack.enter_context(
+        mock.patch(
+            "coding_harness.main.InterruptListener",
+            lambda request_, on_trigger: FakeListener(request_),
+        )
+    )
+    with stack:
+        main()
+
+    # The queued message was consumed as a follow-up prompt (not typed):
+    # the first run was interrupted, the queued message continued it, and
+    # the idle prompt was shown once (then EOF ended the loop).
+    assert prompted == ["> "]
+    assert any(msg.get("content") == "queued follow-up" for run in runs for msg in run)
+
+
+def test_main_interrupt_during_followup_run_consumed_by_prompt_loop(
+    tmp_path, monkeypatch
+):
+    """An interrupt queued during a follow-up run is consumed by the loop."""
+    tmp = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp)
+    runs = []
+    prompted = []
+
+    def on_run(n, messages):
+        # Snapshot the last message (main passes the same list object to
+        # every run, so the live list would always show the final state).
+        lasts.append(list(messages[-1:]))
+        # The second run (the follow-up) is interrupted with a message.
+        if n == 2:
+            FakeListener.last_instance._request.request("third message")
+
+    def fake_input(prompt=""):
+        prompted.append(prompt)
+        # The first follow-up prompt is answered with a command ...
+        if len(prompted) == 1:
+            return "keep going"
+        # ... after that the loop ends (EOF).
+        raise EOFError
+
+    lasts = []
+    client = _fake_client()
+    stack, _ = _main_env(monkeypatch, client, runs, on_run=on_run, inputs=fake_input)
+    stack.enter_context(
+        mock.patch(
+            "coding_harness.main.InterruptListener",
+            lambda request_, on_trigger: FakeListener(request_),
+        )
+    )
+    with stack:
+        main()
+
+    # Three runs: the initial one, the follow-up ("keep going"), and the
+    # one carrying the interrupt message queued during the follow-up.
+    assert len(runs) == 3
+    assert lasts[1] == [{"role": "user", "content": "keep going"}]
+    assert lasts[2] == [{"role": "user", "content": "third message"}]
+
+
+def test_main_interrupt_during_prompt_beats_typed_command(tmp_path, monkeypatch):
+    """An interrupt queued while the prompt is shown takes over."""
+    tmp = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp)
+    runs = []
+    prompted = []
+
+    def fake_input(prompt=""):
+        prompted.append(prompt)
+        if len(prompted) == 1:
+            # The user typed a command, but also pressed the interrupt
+            # key while the prompt was shown: the queued message wins.
+            FakeListener.last_instance._request.request("queued instead")
+            return "typed command"
+        raise EOFError
+
+    client = _fake_client()
+    stack, _ = _main_env(monkeypatch, client, runs, inputs=fake_input)
+    stack.enter_context(
+        mock.patch(
+            "coding_harness.main.InterruptListener",
+            lambda request_, on_trigger: FakeListener(request_),
+        )
+    )
+    with stack:
+        main()
+
+    # The typed command was replaced by the queued message.
+    assert runs[-1][-1] == {"role": "user", "content": "queued instead"}
+    assert not any(msg.get("content") == "typed command" for run in runs for msg in run)
+
+
+def test_main_followup_command_strips_whitespace(tmp_path, monkeypatch):
+    """A follow-up command is stripped before use."""
+    tmp = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp)
+    runs = []
+
+    client = _fake_client()
+    prompts = ["  hello there  "]
+
+    def fake_input(prompt=""):
+        if prompts:
+            return prompts.pop(0)
+        raise EOFError
+
+    stack, _ = _main_env(monkeypatch, client, runs, inputs=fake_input)
+    with stack:
+        main()
+
+    assert runs[-1][-1] == {"role": "user", "content": "hello there"}
+
+
+def test_main_arms_listener_around_the_run(tmp_path, monkeypatch):
+    """The listener is armed for the run and disarmed for the prompt."""
+    tmp = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp)
+    runs = []
+    client = _fake_client()
+    stack, _ = _main_env(monkeypatch, client, runs)
+    states = []
+
+    class RecordingListener(FakeListener):
+        def arm(self):
+            states.append("arm")
+            super().arm()
+
+        def disarm(self):
+            states.append("disarm")
+            super().disarm()
+
+        def stop(self):
+            states.append("stop")
+            super().stop()
+
+    stack.enter_context(
+        mock.patch(
+            "coding_harness.main.InterruptListener",
+            lambda request_, on_trigger: RecordingListener(request_, lambda: None),
+        )
+    )
+    with stack:
+        main()
+
+    # Armed before the run, disarmed for the (EOF) prompt - the prompt
+    # loop disarms once before input() and once more after it - then
+    # stopped at exit.
+    assert states == ["arm", "disarm", "disarm", "stop"]

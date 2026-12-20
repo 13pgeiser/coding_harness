@@ -163,18 +163,34 @@ def shell_panel(
     return Panel(Group(*parts), title=title, border_style="white", title_align="left")
 
 
+def interrupt_hint(keys: str | None) -> str:
+    """Yellow hint shown next to the spinner while the run can be stopped.
+
+    It announces that pressing ``keys`` (e.g. ``Ctrl-C`` or ``ESC``)
+    stops the run after the current step so more context can be given.
+    """
+    return f"({keys}: stop after this step to add more context)"
+
+
 class ElapsedSpinner:
-    """Spinner in a Live view that counts the elapsed waiting time."""
+    """Spinner in a Live view that counts the elapsed waiting time.
+
+    ``hint`` (an optional renderable built from the spinner's message) is
+    rendered to the right of the elapsed time - the interruption notice
+    uses it to tell the user that the run can be stopped.
+    """
 
     def __init__(
         self,
         message: str,
         console: Console | None = None,
         interval: float = 0.1,
+        hint=None,
     ):
         self._message = message
         self._console = console or CONSOLE
         self._interval = interval
+        self._hint_factory = hint
         self._stop = threading.Event()
         self._live: Live | None = None
         self._thread: threading.Thread | None = None
@@ -185,15 +201,18 @@ class ElapsedSpinner:
         # first frame and the spinner would never appear to spin).
         self._spinner: Spinner | None = None
 
-    def _text(self) -> str:
-        return f"{self._message} ({time.monotonic() - self._started_at:.1f}s)"
-
     def _renderable(self):
         """The spinner with the current elapsed time (frame keeps spinning)."""
+        elapsed = f"{self._message} ({time.monotonic() - self._started_at:.1f}s)"
+        if self._hint_factory is not None:
+            elapsed = Text.assemble(
+                (elapsed + "  ", "cyan"),
+                (self._hint_factory(self._message), "yellow"),
+            )
         if self._spinner is None:
-            self._spinner = Spinner("dots", self._text(), style="cyan")
+            self._spinner = Spinner("dots", elapsed, style="cyan")
         else:
-            self._spinner.update(text=self._text())
+            self._spinner.update(text=elapsed)
         return self._spinner
 
     def _tick(self) -> None:

@@ -62,6 +62,27 @@ The terminal UI is built with `rich` (see `coding_harness/ui.py`):
   the kept head (system prompt and initial user goal) on top, followed by
   the complete checkpoint summary (see `coding_harness/compaction.py`).
 
+## Interrupting a run to give more context
+
+While a run waits for the model or executes tools it can be interrupted
+with **Ctrl-C or ESC** (see `coding_harness/interrupt.py`):
+
+- The key press is **queued**, not acted on immediately: the current step
+  still runs to completion (its reply is kept), and the run stops at the
+  next safe point — between steps or between tool calls. The spinner shows
+  the interrupt keys next to the elapsed time.
+- On an interactive terminal the harness then asks for the extra context
+  (an empty reply is fine); the queued message is appended to the
+  conversation and the agent continues right away — the same way a
+  follow-up prompt continues it. A press without a terminal (piped stdin)
+  just stops the run after the current step.
+- The key listener puts the terminal into cbreak mode with **ISIG off**
+  (so Ctrl-C arrives as a key press instead of a SIGINT) and is armed
+  **synchronously on the main thread** around every phase where an
+  interrupt is possible — a background setup would race against the first
+  key press and abort the run with a KeyboardInterrupt. It is disarmed
+  whenever the terminal is needed normally (`input()` prompts, exit).
+
 ## Client-side context compaction
 
 Before every model request the conversation history is measured against
