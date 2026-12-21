@@ -9,6 +9,7 @@ shown to the human.
 
 import json
 import os
+import select
 import signal
 import subprocess
 from typing import Any
@@ -20,6 +21,10 @@ from coding_harness.tokens import cap_tokens
 
 # Timeout for a single run_shell command (seconds).
 SHELL_TIMEOUT = 240
+# Upper bound for the pipe drain after the process group was killed (seconds).
+# If a process escaped the group (setsid/daemon) and still holds the pipe,
+# communicate() would block forever; this bounds that.
+DRAIN_TIMEOUT = 5
 # Maximum number of tokens of tool output fed back to the model.
 MAX_TOOL_TOKEN = 16384
 
@@ -183,7 +188,10 @@ def _tool_run_shell(args: dict) -> ui.ToolOutput:
 
     On timeout the whole process group is SIGKILLed, so no dangling child
     processes are left behind. Partial output written before the timeout is
-    still reported; non-zero exit codes are included in the result.
+    still reported; non-zero exit codes are included in the result. The pipe
+    drain after the kill is bounded (:data:`DRAIN_TIMEOUT`), because a
+    process that escaped the group (``setsid``/daemonized) can keep the pipe
+    open and would otherwise hang the timeout path forever.
     """
     _require(args, "command")
     proc = subprocess.Popen(
@@ -200,8 +208,54 @@ def _tool_run_shell(args: dict) -> ui.ToolOutput:
     except subprocess.TimeoutExpired:
         timed_out = True
         _kill_process_group(proc)
-        stdout, stderr = proc.communicate()
+        try:
+            stdout, stderr = proc.communicate(timeout=DRAIN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            # A process outside the group (setsid/daemon) still holds the
+            # pipe open. Give up on the unread tail, detach and close the
+            # pipes so the (already killed) command cannot linger, and
+            # report what was read before.
+            partial = _drain_after_kill(proc)
+            stderr = (partial or "") + (
+                f"Command timed out after {SHELL_TIMEOUT}s and a detached "
+                "process kept the output pipe open; the unread output tail "
+                "was discarded."
+            )
+            return _shell_output(proc, "", stderr, timed_out=True)
         stderr = (stderr or "") + f"Command timed out after {SHELL_TIMEOUT}s."
+    return _shell_output(proc, stdout, stderr, timed_out=timed_out)
+
+
+def _drain_after_kill(proc: subprocess.Popen) -> str:
+    """Best-effort non-blocking read of the remaining pipe output.
+
+    Only used when the killed command's pipes stay open (an escaped process
+    holds them): read whatever is buffered without blocking, then detach
+    the pipes so the harness never waits on them again.
+    """
+    chunks: list[str] = []
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is None:
+            continue
+        try:
+            ready, _, _ = select.select([pipe], [], [], 0.1)
+            if ready:
+                chunks.append(pipe.read() or "")
+        except (OSError, ValueError):
+            pass
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    return "".join(chunks)
+
+
+def _shell_output(
+    proc: subprocess.Popen, stdout: str | None, stderr: str | None, *, timed_out: bool
+) -> ui.ToolOutput:
+    """Build the tool output of a finished (or timed-out) run_shell call."""
     content = f"STDOUT:\n{stdout or ''}\nSTDERR:\n{stderr or ''}"
     if proc.returncode != 0:
         content += f"\nExit code: {proc.returncode}"

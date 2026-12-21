@@ -150,9 +150,13 @@ class FakeProc:
     pid = 4242
     returncode = -9
 
+    def __init__(self):
+        self._first_call = True
+
     def communicate(self, timeout=None):
-        if timeout is not None:
+        if self._first_call:
             # First call: the command does not finish in time.
+            self._first_call = False
             raise subprocess.TimeoutExpired(cmd="sleep", timeout=timeout)
         return "partial output", "boom"
 
@@ -193,6 +197,68 @@ def test_run_shell_timeout_kill_tolerates_gone_group(monkeypatch):
     monkeypatch.setattr(tools_module.os, "killpg", boom)
     out = _tool_run_shell({"command": "sleep 1000"})
     assert "timed out after" in out.content
+
+
+def test_timeout_drain_is_bounded_and_flagged(monkeypatch):
+    """A detached process holding the pipe must not hang the timeout path."""
+    proc = mock.MagicMock()
+    proc.returncode = -9
+    proc.communicate.side_effect = [
+        subprocess.TimeoutExpired("sleep", tools_module.SHELL_TIMEOUT),
+        subprocess.TimeoutExpired("sleep", tools_module.DRAIN_TIMEOUT),
+    ]
+    proc.stdout = proc.stderr = None
+    monkeypatch.setattr(tools_module.subprocess, "Popen", lambda *a, **kw: proc)
+    monkeypatch.setattr(tools_module, "_kill_process_group", lambda p: None)
+    drain = mock.Mock(return_value="leftover tail")
+    monkeypatch.setattr(tools_module, "_drain_after_kill", drain)
+    out = _tool_run_shell({"command": "sleep 1000"})
+    drain.assert_called_once_with(proc)
+    assert "detached" in out.content and "discarded" in out.content
+    assert "leftover tail" in out.content
+    assert out.content.count("Command timed out") == 1
+
+
+def test_drain_after_kill_closes_pipes():
+    """_drain_after_kill must close the pipes even if select/read fails."""
+    proc = mock.MagicMock()
+    proc.stdout = mock.Mock()
+    proc.stderr = mock.Mock()
+    proc.stdout.read.side_effect = OSError("closed")
+    proc.stderr.read.return_value = "tail"
+    with mock.patch.object(tools_module.select, "select", return_value=([], [], [])):
+        out = tools_module._drain_after_kill(proc)
+    assert out == ""  # nothing ready -> nothing read
+    proc.stdout.close.assert_called_once()
+    proc.stderr.close.assert_called_once()
+
+
+def test_drain_after_kill_reads_ready_pipes():
+    """Buffered output that is ready is read; pipes still get closed."""
+    proc = mock.MagicMock()
+    proc.stdout = mock.Mock()
+    proc.stderr = mock.Mock()
+    proc.stdout.read.return_value = "tail "
+    # A pipe that dies between select and read must not break the drain.
+    proc.stderr.read.side_effect = ValueError("I/O operation on closed file")
+    with mock.patch.object(
+        tools_module.select, "select", return_value=([proc.stdout, proc.stderr], [], [])
+    ):
+        out = tools_module._drain_after_kill(proc)
+    assert out == "tail "
+    proc.stdout.close.assert_called_once()
+    proc.stderr.close.assert_called_once()
+
+
+def test_drain_after_kill_tolerates_closed_pipes():
+    """None pipes are skipped; a failing close is swallowed."""
+    proc = mock.MagicMock()
+    proc.stdout = None
+    proc.stderr = mock.Mock()
+    proc.stderr.close.side_effect = OSError("already gone")
+    with mock.patch.object(tools_module.select, "select", return_value=([], [], [])):
+        out = tools_module._drain_after_kill(proc)
+    assert out == ""
 
 
 def test_kill_process_group_tolerates_errors():

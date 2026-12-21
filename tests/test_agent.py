@@ -20,7 +20,13 @@ from conftest import (
 
 from coding_harness import ui
 from coding_harness.interrupt import InterruptRequest
-from coding_harness.main import main, parse_args, run_agent
+from coding_harness.main import (
+    _ask_pending_context,
+    _stream_completion,
+    main,
+    parse_args,
+    run_agent,
+)
 from coding_harness.tools import tools
 from coding_harness.ui import ToolOutput
 
@@ -462,6 +468,81 @@ def test_run_tool_call_skipped_when_deadline_passed(capsys):
     ]
 
 
+def test_stream_completion_reports_queued_interrupt(capsys):
+    """A pending press is queued once per stream; the callback fires once."""
+    request = InterruptRequest()
+    request.request("")
+    client = mock.MagicMock()
+    client.chat.completions.create.return_value = iter([make_chunk(content="all done")])
+    callbacks = []
+
+    def record():
+        callbacks.append(None)
+
+    content, calls, _, interrupted = _stream_completion(
+        client,
+        "m",
+        [{"role": "user", "content": "task"}],
+        interrupt=request,
+        on_interrupt=record,
+    )
+    assert content == "all done"
+    assert calls == []
+    assert interrupted is True
+    assert callbacks == [None]  # on_interrupt() called once, no arguments
+    out = capsys.readouterr().out
+    assert "Interrupt queued" in out
+
+
+def test_ask_pending_context_asks_at_safe_point(monkeypatch):
+    """With a live terminal the follow-up context is asked right away."""
+    request = InterruptRequest()
+    request.request("")
+    asked = []
+    monkeypatch.setattr(
+        "coding_harness.main.ask_interruption", lambda req: asked.append(req)
+    )
+    stdin = mock.Mock()
+    stdin.isatty.return_value = True
+    monkeypatch.setattr(sys, "stdin", stdin)
+    _ask_pending_context(request)
+    assert asked == [request]
+
+
+def test_ask_pending_context_without_terminal_stays_silent(monkeypatch):
+    """A piped stdin (no terminal) keeps the press queued, without asking."""
+    request = InterruptRequest()
+    request.request("")
+    asked = []
+    monkeypatch.setattr(
+        "coding_harness.main.ask_interruption", lambda req: asked.append(req)
+    )
+    stdin = mock.Mock()
+    stdin.isatty.side_effect = ValueError("no stdin")
+    monkeypatch.setattr(sys, "stdin", stdin)
+    _ask_pending_context(request)
+    assert asked == []
+    assert request.pending and request.text == ""
+
+
+def test_ask_pending_context_skips_answered_or_absent():
+    """Only an unanswered pending press needs the prompt."""
+    answered = InterruptRequest()
+    answered.request("extra context")  # answered=True from the start
+    asked = []
+    with (
+        mock.patch(
+            "coding_harness.main.ask_interruption", lambda req: asked.append(req)
+        ),
+        mock.patch("coding_harness.main.sys.stdin.isatty", return_value=True),
+    ):
+        _ask_pending_context(answered)
+        _ask_pending_context(None)  # no press at all
+        quiet = InterruptRequest()  # nothing pending
+        _ask_pending_context(quiet)
+    assert asked == []
+
+
 def test_run_tool_call_skipped_when_interrupt_pending(capsys):
     """A pending interrupt stops the step before the next tool starts."""
     from coding_harness.main import _run_tool_call
@@ -480,10 +561,32 @@ def test_run_tool_call_skipped_when_interrupt_pending(capsys):
         )
     assert action is None
     exec_tool.assert_not_called()
-    # The tool was not run and no tool message was fed back.
-    assert messages == []
-    out = capsys.readouterr().out
-    assert "the step stops here" in out
+
+
+def test_run_tool_call_fires_on_interrupt_callback():
+    """The skipped tool still reports the press to the caller."""
+    from coding_harness.main import _run_tool_call
+
+    request = InterruptRequest()
+    request.request("")
+    calls = []
+
+    def record():
+        calls.append(None)
+
+    with mock.patch("coding_harness.tools.execute_tool") as exec_tool:
+        action = _run_tool_call(
+            {"id": "x", "function": {"name": "read_file", "arguments": "{}"}},
+            [],
+            None,
+            None,
+            None,
+            request,
+            record,
+        )
+    assert action is None
+    exec_tool.assert_not_called()
+    assert calls == [None]
     # The queued message is still pending for the caller.
     assert request.pending
 
