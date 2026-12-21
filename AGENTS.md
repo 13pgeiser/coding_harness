@@ -247,34 +247,8 @@ The agent (see `coding_harness/tools.py`) can use these tools:
 - `edit_file`: Replace an exact, unique string in a file (`old_str` -> `new_str`).
 - `multi_edit`: Apply several exact-string replacements to one file atomically (all succeed or none are written).
 
-Command line parameters (via `make run` / `python -m coding_harness`):
-
-- `--base-url`: Base URL of the OpenAI-compatible proxy. Default: `http://localhost:9931/v1`
-- `--model`: Model name to use. Default: `None`; if not given, the first model provided by the proxy is used.
-- `--prompt`: Initial prompt for the agent. Default: `None`; if not given and
-  stdin is a terminal, the agent asks for it (multi-line; an empty line
-  finishes the input). With piped stdin, the piped text is used. If neither
-  `--prompt` nor TASK.md is given, the agent asks; if TASK.md exists (and no
-  `--prompt` was given), the agent runs it immediately without interaction.
-- `--exit`: Exit when the model has finished the task. Default: `False`;
-  without the switch the agent stays in an interactive loop and asks for a
-  follow-up prompt. Follow-up inputs continue the same conversation (the
-  default prompt is only sent once). Commands start with `/`; `/exit` leaves
-  the loop, `/compact` forces a context compaction right now (the automatic
-  compaction still triggers on its own). Both commands also work at the
-  interruption ("add context") prompt of an interrupted run. Ctrl-D /
-  Ctrl-C also exit.
-- `--step-timeout`: Cancel any agent step that takes longer than this many
-  seconds. Default: `1800`.
-- `--max-context`: Maximum context window in tokens for client-side
-  compaction. The effective limit is `min(given value, max_model_len)`;
-  helps testing the compaction algorithm with small local models.
-
-Example:
-
-```bash
-make run ARGS="--model my-model"
-make run ARGS="--base-url http://localhost:8080/v1"
-```
+The command line parameters (via `make run` / `python -m coding_harness`)
+are documented for the end user in `README.md` (see "Command line
+arguments" there); keep the two in sync when changing them.
 
 When committing, add "Co-authored-by: <your name>"
