@@ -756,6 +756,74 @@ def test_maybe_compact_reuses_given_compactor(tmp_path):
     assert maybe_compact(fake_client(), "m", messages, compactor=c) is False
 
 
+# --- Compactor: force_compact (the /compact command) -------------------------------
+
+
+def test_force_compact_ignores_the_budget(tmp_path):
+    """A forced compaction summarizes even far below the automatic thresholds."""
+    client = fake_client("## Primary Goal\nforced checkpoint")
+    c = Compactor(
+        client,
+        "m",
+        100000,
+        min_remaining=5,
+        keep_recent=2,
+        session_log=SessionLog(str(tmp_path / "s.jsonl")),
+    )
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", "a1"),
+        msg("assistant", "a2"),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    # The automatic path would do nothing here (tiny history, huge budget).
+    assert c.compact(messages, 10) is False
+    shown: list = []
+    assert c.force_compact(messages, 10, on_summary=shown.append) is True
+    client.chat.completions.create.assert_called_once()
+    # The middle slice was replaced by the checkpoint, the recent
+    # messages are kept verbatim.
+    assert "forced checkpoint" in messages[2]["content"]
+    assert messages[-1] == msg("assistant", "r4")
+    assert shown and "forced checkpoint" in shown[0]
+    # The compaction is logged like an automatic one.
+    compactions = [e for e in c.session_log.events() if e["type"] == "compaction"]
+    assert len(compactions) == 1
+
+
+def test_force_compact_refuses_when_nothing_removable(tmp_path):
+    """The protected head plus the recent window covers everything: no-op."""
+    c = make_compactor(tmp_path, max_context=100000)
+    messages = [msg("system", "sys"), msg("user", "goal")]
+    assert c.force_compact(messages) is False
+    c.client.chat.completions.create.assert_not_called()
+
+
+def test_force_compact_keeps_history_when_summarization_fails(tmp_path):
+    """A permanently failing checkpoint call leaves the history untouched."""
+    client = mock.MagicMock()
+    client.chat.completions.create.side_effect = RuntimeError("boom")
+    with mock.patch.object(retry_module.time, "sleep"):
+        c = Compactor(client, "m", 100000)
+        messages = [
+            msg("system", "sys"),
+            msg("user", "goal"),
+            msg("assistant", "a1"),
+            msg("user", "r1"),
+        ]
+        assert c.force_compact(messages) is False
+    assert messages == [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", "a1"),
+        msg("user", "r1"),
+    ]
+
+
 # --- summary_hash ------------------------------------------------------------------------
 
 

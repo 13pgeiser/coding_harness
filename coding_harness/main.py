@@ -310,6 +310,21 @@ def _show_summary(summary: str) -> None:
     ui.CONSOLE.print(ui.compaction_panel(summary))
 
 
+def _force_compaction(compactor: Compactor, messages: list, loop_guard=None) -> bool:
+    """Handle the ``/compact`` command: compact the history right now.
+
+    The automatic thresholds play no role (the user forces the
+    compaction); the automatic compaction still triggers on its own when
+    the user does nothing. Returns True when the history was compacted.
+    """
+    compacted = compactor.force_compact(messages, on_summary=_show_summary)
+    if compacted and loop_guard is not None:
+        # We restart "fresh": the loop-detection windows are cleared
+        # (the same reset the automatic compaction performs).
+        loop_guard.reset()
+    return compacted
+
+
 # 4. The agent loop
 def run_agent(
     client,
@@ -951,6 +966,17 @@ def main() -> None:
         if command.startswith("/"):
             if command == "/exit":
                 break
+            if command == "/compact":
+                # Force a compaction at this point (the automatic
+                # compaction keeps working when nothing is typed).
+                if _force_compaction(compactor, messages, loop_guard):
+                    ui.CONSOLE.print("[cyan]Compacted the conversation history.[/cyan]")
+                else:
+                    ui.CONSOLE.print(
+                        "[yellow]Nothing to compact: the history is too "
+                        "short, or it is all critical context.[/yellow]"
+                    )
+                continue
             ui.CONSOLE.print(
                 f"[red]Unknown command '{command}'. Type /exit to quit.[/red]"
             )

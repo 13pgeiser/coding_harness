@@ -131,6 +131,15 @@ the token budget (`coding_harness/compaction.py`):
 - When compaction triggers, the loop-detection action window in
   `guard.py` is cleared: the model continues from the checkpoint, so the
   harness restarts "fresh".
+- **Manual compaction** (`/compact`): in the interactive follow-up loop the
+  user can force a compaction at any point with the `/compact` command.
+  `Compactor.force_compact()` bypasses the budget check and compacts the
+  history immediately (same protected context, same safety guarantees: if
+  nothing removable is left between the protected head and the recent
+  messages, or the checkpoint call fails permanently, the history is kept
+  untouched and nothing is shown). The automatic compaction keeps working
+  when the user does nothing. After a forced compaction the loop-detection
+  window is cleared like after an automatic one.
 
 ## Resumable sessions
 
@@ -238,7 +247,8 @@ Command line parameters (via `make run` / `python -m coding_harness`):
   without the switch the agent stays in an interactive loop and asks for a
   follow-up prompt. Follow-up inputs continue the same conversation (the
   default prompt is only sent once). Commands start with `/`; `/exit` leaves
-  the loop. Ctrl-D / Ctrl-C also exit.
+  the loop, `/compact` forces a context compaction right now (the automatic
+  compaction still triggers on its own). Ctrl-D / Ctrl-C also exit.
 - `--step-timeout`: Cancel any agent step that takes longer than this many
   seconds. Default: `1800`.
 - `--max-context`: Maximum context window in tokens for client-side

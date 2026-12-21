@@ -6,11 +6,13 @@ import os
 import runpy
 import sys
 import tempfile
+from collections import deque
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 from conftest import (
+    fake_client,
     make_chunk,
     make_client,
     make_fragment,
@@ -19,6 +21,8 @@ from conftest import (
 )
 
 from coding_harness import ui
+from coding_harness.compaction import Compactor
+from coding_harness.guard import LoopGuard
 from coding_harness.interrupt import InterruptRequest
 from coding_harness.main import (
     _ask_pending_context,
@@ -1141,6 +1145,144 @@ def test_main_interactive_unknown_command(capsys):
     # Unknown commands do not trigger another agent run.
     run_agent_mock.assert_called_once()
     assert "Unknown command" in capsys.readouterr().out
+
+
+# --- the /compact command -----------------------------------------------------
+
+
+def test_force_compaction_compacts_and_resets_the_guard():
+    """A forced compaction runs below the budget and clears the guard."""
+    from coding_harness.main import _force_compaction
+
+    client = fake_client("checkpoint")
+    guard = LoopGuard()
+    compactor = Compactor(client, "m", 100000, min_remaining=5, keep_recent=2)
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "goal"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "r1"},
+        {"role": "assistant", "content": "r2"},
+        {"role": "user", "content": "r3"},
+        {"role": "assistant", "content": "r4"},
+    ]
+    assert _force_compaction(compactor, messages, guard) is True
+    assert "checkpoint" in messages[2]["content"]
+    # The recent window (2 messages) survived verbatim.
+    assert messages[-1] == {"role": "assistant", "content": "r4"}
+    # The guard was reset (the loop-detection windows are cleared).
+    assert guard._actions == deque()
+    assert guard._interventions == {}
+
+
+def test_force_compaction_refuses_when_nothing_removable():
+    from coding_harness.main import _force_compaction
+
+    compactor = Compactor(fake_client(), "m", 100000)
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "goal"},
+    ]
+    assert _force_compaction(compactor, messages) is False
+
+
+def test_main_compact_command_forces_compaction(capsys, tmp_path, monkeypatch):
+    """/compact compacts the history without another agent run."""
+    monkeypatch.chdir(tmp_path)
+    real_compactor = Compactor
+
+    def make_compactor(client, model, max_context=None, **kwargs):
+        # A small budget so the forced compaction actually fires with the
+        # small history of this test.
+        kwargs.setdefault("min_remaining", 5)
+        kwargs.setdefault("keep_recent", 2)
+        return real_compactor(
+            fake_client("## Primary Goal\nforced checkpoint"), model, 100, **kwargs
+        )
+
+    def fake_run_agent(*args, **kwargs):
+        # The mocked agent still leaves a (small) history behind: the
+        # system prompt, the initial goal, the tool-call exchange and a
+        # couple of turns - enough for a forced compaction to remove the
+        # middle slice. The messages list is one of the positional
+        # arguments.
+        messages = args[2]
+        messages.append({"role": "assistant", "content": "turn one"})
+        messages.append({"role": "user", "content": "follow up"})
+        messages.append({"role": "assistant", "content": "turn two"})
+
+    with (
+        mock.patch.object(
+            sys, "argv", ["coding_harness", "--model", "m", "--prompt", "p"]
+        ),
+        mock.patch.object(sys, "stdin", _FakeStdin(is_tty=False)),
+        mock.patch(
+            "coding_harness.main.OpenAI",
+            return_value=mock.MagicMock(
+                models=mock.MagicMock(
+                    list=mock.Mock(
+                        return_value=mock.MagicMock(data=[SimpleNamespace(id="m")])
+                    )
+                )
+            ),
+        ),
+        mock.patch(
+            "coding_harness.main.run_agent", side_effect=fake_run_agent
+        ) as run_agent_mock,
+        mock.patch("coding_harness.main.session_path", return_value=None),
+        mock.patch("coding_harness.main.Compactor", side_effect=make_compactor),
+        mock.patch("builtins.input", side_effect=["/compact", "/exit"]),
+    ):
+        main()
+    out = capsys.readouterr().out
+    # The forced compaction made a summarization call ...
+    assert "Compacted the conversation history" in out
+    assert "forced checkpoint" in out
+    # ... but never started another agent run.
+    run_agent_mock.assert_called_once()
+
+
+def test_main_compact_command_refused_when_nothing_removable(
+    capsys, tmp_path, monkeypatch
+):
+    """When the history cannot be compacted, the command says so and keeps looping."""
+    monkeypatch.chdir(tmp_path)
+    real_compactor = Compactor
+
+    def make_compactor(client_, model, max_context=None, **kwargs):
+        # keep_recent=10: the recent window reaches back to the protected
+        # initial user message, so nothing between head and recent
+        # messages can be removed.
+        kwargs.setdefault("keep_recent", 10)
+        kwargs.setdefault("min_remaining", 5)
+        return real_compactor(
+            fake_client("## Primary Goal\nforced checkpoint"), model, 100, **kwargs
+        )
+
+    with (
+        mock.patch.object(
+            sys, "argv", ["coding_harness", "--model", "m", "--prompt", "p"]
+        ),
+        mock.patch.object(sys, "stdin", _FakeStdin(is_tty=False)),
+        mock.patch(
+            "coding_harness.main.OpenAI",
+            return_value=mock.MagicMock(
+                models=mock.MagicMock(
+                    list=mock.Mock(
+                        return_value=mock.MagicMock(data=[SimpleNamespace(id="m")])
+                    )
+                )
+            ),
+        ),
+        mock.patch("coding_harness.main.run_agent") as run_agent_mock,
+        mock.patch("coding_harness.main.session_path", return_value=None),
+        mock.patch("coding_harness.main.Compactor", side_effect=make_compactor),
+        mock.patch("builtins.input", side_effect=["/compact", "/exit"]),
+    ):
+        main()
+    out = capsys.readouterr().out
+    assert "Nothing to compact" in out
+    run_agent_mock.assert_called_once()
 
 
 def test_main_interactive_eof_exits(capsys):

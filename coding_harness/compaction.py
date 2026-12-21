@@ -556,6 +556,19 @@ class Compactor:
 
     # --- compaction -------------------------------------------------------------
 
+    def force_compact(
+        self, messages: list, prompt_tokens: int | None = None, on_summary=None
+    ) -> bool:
+        """Compact ``messages`` regardless of the budget (the ``/compact``
+        command).
+
+        True when the history was modified; False when it cannot be
+        compacted (too short, or nothing removable between the protected
+        head and the recent messages) - the automatic thresholds play no
+        role here.
+        """
+        return self._compact(messages, prompt_tokens, on_summary, force=True)
+
     def compact(
         self, messages: list, prompt_tokens: int | None = None, on_summary=None
     ) -> bool:
@@ -566,8 +579,26 @@ class Compactor:
         the history was modified. ``on_summary`` (optional) receives the
         checkpoint markdown so the UI can display it.
         """
+        return self._compact(messages, prompt_tokens, on_summary, force=False)
+
+    def _compact(
+        self,
+        messages: list,
+        prompt_tokens: int | None = None,
+        on_summary=None,
+        force: bool = False,
+    ) -> bool:
+        """The shared compaction body (see :meth:`compact`/:meth:`force_compact`).
+
+        With ``force`` the budget check is skipped: the history is compacted
+        on the user's request (the ``/compact`` command), while the
+        automatic path only compacts when ``should_compact`` says the
+        budget is exceeded.
+        """
         tokens = current_tokens(messages, prompt_tokens)
-        if not self.should_compact(tokens):
+        # The user forced the compaction (the ``/compact`` command): the
+        # budget check does not apply.
+        if not force and not self.should_compact(tokens):
             return False
 
         # The first index that may be removed, and the start of the recent
@@ -620,7 +651,13 @@ class Compactor:
             # beyond half the window is not this history's overhead.
             if limit and overhead <= limit // 2:
                 estimated = prompt_tokens - reduced
-        if not self.should_compact(estimated) and not self.should_compact(local_after):
+        if (
+            not force
+            and not self.should_compact(estimated)
+            and not self.should_compact(local_after)
+        ):
+            # Pruning brought the history back into budget: no summarization
+            # needed (a forced compaction always continues to summarize).
             return pruned > 0
         tokens = max(estimated, local_after)
 
