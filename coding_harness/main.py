@@ -14,6 +14,7 @@ from coding_harness.compaction import (
     Compactor,
     SessionLog,
     estimate_tokens,
+    repair_tool_responses,
     replay_messages,
 )
 from coding_harness.guard import LoopGuard
@@ -289,7 +290,9 @@ def _ask_pending_context(interrupt: InterruptRequest | None) -> None:
     Called at the next safe point after a press (between steps): with a
     usable terminal the extra context is asked right there (an empty
     reply is fine - the press then only stops the run); without a
-    terminal (a piped stdin) the request stays queued silently.
+    terminal (a piped stdin) the request stays queued silently. The
+    slash commands work here too (``/compact``, ``/exit``): they are
+    handled by the caller and never delivered to the model.
     """
     # Only a press that has not been answered yet needs the prompt; a
     # run without a press (or an already-answered one) stays silent.
@@ -310,6 +313,16 @@ def _show_summary(summary: str) -> None:
     ui.CONSOLE.print(ui.compaction_panel(summary))
 
 
+def _compact_started() -> None:
+    """Note shown when a compaction really starts.
+
+    Compaction (pruning + possibly chunked summarization calls) can take a
+    while; the message tells the user the harness is working instead of
+    looking stuck.
+    """
+    ui.CONSOLE.print("[cyan]Compaction in progress...[/cyan]")
+
+
 def _force_compaction(compactor: Compactor, messages: list, loop_guard=None) -> bool:
     """Handle the ``/compact`` command: compact the history right now.
 
@@ -317,7 +330,9 @@ def _force_compaction(compactor: Compactor, messages: list, loop_guard=None) -> 
     compaction); the automatic compaction still triggers on its own when
     the user does nothing. Returns True when the history was compacted.
     """
-    compacted = compactor.force_compact(messages, on_summary=_show_summary)
+    compacted = compactor.force_compact(
+        messages, on_summary=_show_summary, on_start=_compact_started
+    )
     if compacted and loop_guard is not None:
         # We restart "fresh": the loop-detection windows are cleared
         # (the same reset the automatic compaction performs).
@@ -391,7 +406,12 @@ def run_agent(
         if (
             compactor is not None
             and len(messages) > 1
-            and compactor.compact(messages, estimate, on_summary=_show_summary)
+            and compactor.compact(
+                messages,
+                estimate,
+                on_summary=_show_summary,
+                on_start=_compact_started,
+            )
         ):
             # We restart "fresh": the loop-detection windows are cleared.
             if loop_guard is not None:
@@ -674,42 +694,6 @@ def repair_tool_call_arguments(tool_calls: list) -> list:
     return repaired
 
 
-def repair_tool_responses(messages: list) -> None:
-    """Fix an assistant tool call whose tool responses never got logged.
-
-    When a run is aborted *during* tool execution, the session log ends
-    with an assistant message carrying ``tool_calls`` whose ``tool``
-    responses are missing; inference servers reject such a history. Every
-    missing response is completed with an error message, so the replayed
-    history is valid again.
-    """
-    responded: set = {
-        m.get("tool_call_id")
-        for m in messages
-        if isinstance(m, dict) and m.get("role") == "tool"
-    }
-    for message in messages:
-        if not (isinstance(message, dict) and message.get("role") == "assistant"):
-            continue
-        for call in message.get("tool_calls") or []:
-            call_id = call.get("id")
-            if call_id is None or call_id in responded:
-                continue
-            responded.add(call_id)
-            name = (call.get("function") or {}).get("name", "the tool")
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": (
-                        f"Error: the result of {name} was never recorded: the "
-                        "previous run was interrupted during tool execution. "
-                        "Re-run the call if you still need its result."
-                    ),
-                }
-            )
-
-
 def confirm(message: str, default: bool) -> bool | None:
     """Ask a yes/no question; the answer of ``default`` ends an empty reply.
 
@@ -778,6 +762,45 @@ def _ask_followup() -> str | None:
         return None
     except OSError:
         return None
+
+
+def _run_command(
+    command: str,
+    compactor: Compactor,
+    messages: list,
+    loop_guard: guard_module.LoopGuard | None,
+) -> str | bool:
+    """Handle one slash command from the interactive prompt.
+
+    Returns ``"continue"`` (keep the loop going - at the idle ``> ``
+    prompt), ``"continue-run"`` (keep going *and* run the agent again
+    right away, without the idle prompt: ``/compact`` at the
+    interruption prompt), ``"exit"`` (leave the loop) or ``False`` (the
+    command was not a slash command at all - the caller treats it as a
+    regular follow-up prompt).
+
+    Commands are accepted wherever an interactive prompt is read: the
+    idle ``> `` prompt *and* the follow-up context of an interrupted
+    run (the "interrupt (add context...)" prompt), so ``/compact`` and
+    friends work there too instead of being delivered to the model.
+    """
+    if not command.startswith("/"):
+        return False
+    if command == "/exit":
+        return "exit"
+    if command == "/compact":
+        # Force a compaction at this point (the automatic compaction
+        # keeps working when nothing is typed).
+        if _force_compaction(compactor, messages, loop_guard):
+            ui.CONSOLE.print("[cyan]Compacted the conversation history.[/cyan]")
+        else:
+            ui.CONSOLE.print(
+                "[yellow]Nothing to compact: the history is too "
+                "short, or it is all critical context.[/yellow]"
+            )
+        return "continue-run"
+    ui.CONSOLE.print(f"[red]Unknown command '{command}'. Type /exit to quit.[/red]")
+    return "continue"
 
 
 def main() -> None:
@@ -906,23 +929,14 @@ def main() -> None:
     finally:
         listener.disarm()
 
-    def _continue_with_queued_message() -> bool:
-        """Continue the conversation with the queued interrupt message.
+    def _run_agent() -> bool:
+        """Run the agent on the current history (always returns True).
 
-        A queued press whose follow-up context was never asked is asked
-        here (the idle prompt is the safe point); True when the press
-        carried a non-empty message that continues the conversation.
+        The listener is armed around the run (the interrupt keys work
+        while it waits for the model and executes tools) and disarmed
+        when it ends, so the terminal is back to cooked mode for the
+        next prompt.
         """
-        _ask_pending_context(interrupt)
-        pending, text = interrupt.take()
-        if not pending:
-            return False
-        if not text:
-            # An empty press only stopped the run: nothing to continue.
-            return True
-        messages.append({"role": "user", "content": text})
-        if compactor.session_log is not None:
-            compactor.session_log.log_message(messages[-1])
         listener.arm()
         try:
             run_agent(
@@ -939,19 +953,69 @@ def main() -> None:
             listener.disarm()
         return True
 
+    def _handle_command(command: str) -> str | None:
+        """Handle a slash command: "continue"/"continue-run"/"exit", or
+        None when the text is not a slash command at all."""
+        result = _run_command(command, compactor, messages, loop_guard)
+        return None if result is False else str(result)
+
+    def _continue_with_queued_message() -> bool:
+        """Continue the conversation with the queued interrupt message.
+
+        A queued press whose follow-up context was never asked is asked
+        here (the idle prompt is the safe point); True when the press
+        carried a non-empty message that was consumed (delivered to the
+        model or handled as a command - the follow-up loop keeps going
+        either way).
+        """
+        _ask_pending_context(interrupt)
+        pending, text = interrupt.take()
+        if not pending:
+            return False
+        if not text:
+            # An empty press only stopped the run: nothing to continue.
+            return True
+        if text.startswith("/"):
+            # A slash command typed at the interruption prompt (or
+            # queued by a listener): handle it here - the command must
+            # not be delivered to the model as a regular message.
+            # ``/exit`` ends the whole follow-up loop (exit_requested);
+            # ``/compact`` continues the agent right away (the loops
+            # keep going after the compaction, without the idle prompt).
+            action = _handle_command(text.strip())
+            if action == "exit":
+                nonlocal exit_requested
+                exit_requested = True
+                return True
+            if action == "continue-run":
+                return _run_agent()
+            return True
+        messages.append({"role": "user", "content": text})
+        if compactor.session_log is not None:
+            compactor.session_log.log_message(messages[-1])
+        return _run_agent()
+
+    # A /exit typed at the interruption prompt (a queued message) ends
+    # the session right here, without ever showing the idle prompt.
+    exit_requested = False
     while not args.exit and interrupt.requested:
         # The run was interrupted (Ctrl-C / ESC): continue the
-        # conversation with the queued message right away.
+        # conversation with the queued message right away - the command
+        # case sets exit_requested, and the consumed press ends this
+        # loop on its own.
         _continue_with_queued_message()
 
     # Follow-up prompts continue the same conversation (unless --exit).
     # The loop is entered when the run was interactive (TASK.md or a prompt
-    # was used) or when a previous session was resumed.
+    # was used) or when a previous session was resumed. A /exit typed at
+    # an idle prompt sets ``exit_requested``, which ends the loop.
     interactive = initial_messages is not None or bool(task_md or extra)
-    while not args.exit and interactive:
+    while not args.exit and interactive and not exit_requested:
         # A queued press (during the run or an empty one) is consumed
         # here: its message - if any - continues the conversation
-        # instead of the idle prompt.
+        # instead of the idle prompt. A queued command is handled
+        # right here (it is never delivered to the model); a queued
+        # /exit ends the loop without an idle prompt.
         if _continue_with_queued_message():
             continue
         listener.disarm()  # input() needs the terminal in cooked mode
@@ -963,43 +1027,19 @@ def main() -> None:
         if command is None:
             # The prompt was closed (EOF): leave the loop.
             break
-        if command.startswith("/"):
-            if command == "/exit":
-                break
-            if command == "/compact":
-                # Force a compaction at this point (the automatic
-                # compaction keeps working when nothing is typed).
-                if _force_compaction(compactor, messages, loop_guard):
-                    ui.CONSOLE.print("[cyan]Compacted the conversation history.[/cyan]")
-                else:
-                    ui.CONSOLE.print(
-                        "[yellow]Nothing to compact: the history is too "
-                        "short, or it is all critical context.[/yellow]"
-                    )
-                continue
-            ui.CONSOLE.print(
-                f"[red]Unknown command '{command}'. Type /exit to quit.[/red]"
-            )
-            continue
         if not command:
+            continue
+        action = _handle_command(command)
+        if action == "exit":
+            exit_requested = True
+            break
+        if action:
+            # A slash command (handled by _handle_command): continue.
             continue
         messages.append({"role": "user", "content": command})
         if compactor.session_log is not None:
             compactor.session_log.log_message(messages[-1])
-        listener.arm()
-        try:
-            run_agent(
-                client,
-                model,
-                messages,
-                max_context,
-                step_timeout=args.step_timeout,
-                loop_guard=loop_guard,
-                compactor=compactor,
-                interrupt=interrupt,
-            )
-        finally:
-            listener.disarm()
+        _run_agent()
 
     # A clean exit: the session file is removed (an interrupted run -
     # crash, Ctrl-C, SIGTERM - leaves it behind for the next start).

@@ -7,6 +7,7 @@ import runpy
 import sys
 import tempfile
 from collections import deque
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
@@ -1175,6 +1176,55 @@ def test_force_compaction_compacts_and_resets_the_guard():
     assert guard._interventions == {}
 
 
+def test_force_compaction_repairs_incomplete_tool_group():
+    """An interrupted step must not survive /compact as an orphan.
+
+    The reported failure: a key press stopped a step mid-tool-group (the
+    assistant message keeps its tool_calls, but not every tool response
+    was executed). The compaction then kept that broken group verbatim
+    in the recent slice, so the *next* request died with HTTP 400:
+    "an assistant message that made tool calls cannot be continued".
+    Every tool call must have its response after the compaction,
+    no matter where the cut lands.
+    """
+    from coding_harness.main import _force_compaction
+
+    compactor = Compactor(
+        fake_client("checkpoint"), "m", 100000, min_remaining=5, keep_recent=2
+    )
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "goal"},
+        {"role": "assistant", "content": "old"},
+        {"role": "user", "content": "old follow-up"},
+        # The interrupted step: two tool calls, one response only.
+        {
+            "role": "assistant",
+            "content": "let me check",
+            "tool_calls": [
+                {
+                    "id": "a1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                },
+                {
+                    "id": "a2",
+                    "type": "function",
+                    "function": {"name": "run_shell", "arguments": "{}"},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "a1", "content": "file content"},
+    ]
+    assert _force_compaction(compactor, messages) is True
+    responded = [m["tool_call_id"] for m in messages if m["role"] == "tool"]
+    for call in messages[-3]["tool_calls"]:
+        assert call["id"] in responded
+    assert messages[-1]["tool_call_id"] == "a2"
+    assert messages[-1]["content"].startswith("Error:")
+    assert "run_shell" in messages[-1]["content"]
+
+
 def test_force_compaction_refuses_when_nothing_removable():
     from coding_harness.main import _force_compaction
 
@@ -1283,6 +1333,215 @@ def test_main_compact_command_refused_when_nothing_removable(
     out = capsys.readouterr().out
     assert "Nothing to compact" in out
     run_agent_mock.assert_called_once()
+
+
+def _interrupt_with_command(monkeypatch, command, runs=None, inputs=None, on_run=None):
+    """Patch main() for a run whose interrupt is answered with ``command``.
+
+    Returns ``(runs, stack)``. The interrupt key is queued during the
+    first run; the "interrupt (add context ...)" prompt
+    (:func:`ask_interruption`) is patched to answer with ``command``, so
+    the queued follow-up text of the interruption is ``command``.
+    ``runs`` optionally overrides the run list (when the caller patches
+    the collaborators after the stack was built); ``inputs`` optionally
+    replaces the ``input()`` behaviour of the helper (a callable - used
+    directly - or a list of canned answers); ``on_run`` optionally
+    replaces the run handler (it must queue the interrupt itself).
+    """
+    tmp = tempfile.mkdtemp()
+    monkeypatch.chdir(tmp)
+    if runs is None:
+        runs = []
+
+    def default_on_run(n, messages):
+        if n == 1:
+            # The key press arrives while the first run is active; the
+            # follow-up context is asked at the next safe point (the
+            # patched prompt below answers with ``command``).
+            FakeListener.last_instance._request.request("")
+            # The mocked agent leaves a small history behind (like the
+            # real one): enough turns for a /compact to remove the
+            # middle slice.
+            messages.append({"role": "assistant", "content": "turn one"})
+            messages.append({"role": "user", "content": "follow up"})
+            messages.append({"role": "assistant", "content": "turn two"})
+
+    on_run = on_run or default_on_run
+
+    client = _fake_client()
+    stack, _ = _main_env(
+        monkeypatch,
+        client,
+        runs,
+        on_run=on_run,
+        inputs=inputs if callable(inputs) else (inputs or None),
+    )
+    # A tty stdin: _ask_pending_context asks for the follow-up context,
+    # which is answered by the patched prompt below (not through input).
+    stack.enter_context(mock.patch.object(sys, "stdin", _FakeStdin(is_tty=True)))
+    stack.enter_context(
+        mock.patch(
+            "coding_harness.main.InterruptListener",
+            lambda request_, on_trigger: FakeListener(request_),
+        )
+    )
+    stack.enter_context(
+        mock.patch(
+            "coding_harness.main.ask_interruption",
+            side_effect=lambda request, lines=None: request.request(command),
+        )
+    )
+    return runs, stack
+
+
+def test_main_compact_command_at_the_interruption_prompt(capsys, tmp_path, monkeypatch):
+    """/compact typed at the interrupt prompt forces a compaction.
+
+    The command is a harness command, not a message for the model: it
+    must not be delivered to the conversation (the regression that
+    started this: /compact was passed to the model as regular text).
+    After the compaction the agent continues right away (the loops keep
+    going without the idle prompt - no /continue needed).
+    """
+    monkeypatch.chdir(tmp_path)
+    real_compactor = Compactor
+    runs = []
+
+    def make_compactor(client, model, max_context=None, **kwargs):
+        # A small budget so the forced compaction actually fires with the
+        # small history of this test.
+        kwargs.setdefault("min_remaining", 5)
+        kwargs.setdefault("keep_recent", 2)
+        return real_compactor(
+            fake_client("## Primary Goal\nforced checkpoint"), model, 100, **kwargs
+        )
+
+    _, stack = _interrupt_with_command(monkeypatch, "/compact", runs=runs)
+    stack.enter_context(
+        mock.patch("coding_harness.main.Compactor", side_effect=make_compactor)
+    )
+    with stack:
+        main()
+
+    out = capsys.readouterr().out
+    # The command was recognized at the interruption prompt ...
+    assert "Compacted the conversation history" in out
+    assert "forced checkpoint" in out
+    # ... and the loops continued right after: the second agent run
+    # started without the idle prompt ("compacted" is not a user
+    # message), and "/compact" itself is nowhere in the conversation.
+    assert len(runs) == 2
+    assert not any(
+        msg.get("content") == "/compact" for messages in runs for msg in messages
+    )
+    assert not any(
+        msg.get("content") == "compacted" for messages in runs for msg in messages
+    )
+
+
+def test_main_exit_command_at_the_interruption_prompt(tmp_path, monkeypatch):
+    """The /exit command typed at the interrupt prompt leaves the loop."""
+    runs, stack = _interrupt_with_command(monkeypatch, "/exit")
+    # The input() side_effect raises EOFError: without the /exit the loop
+    # would show the idle prompt and read the (EOF) input; with it the
+    # loop ends right away - either way only the first run happened, but
+    # the queued command must not be delivered to the model.
+    with stack:
+        main()
+    assert len(runs) == 1
+    assert not any(
+        msg.get("content") == "/exit" for messages in runs for msg in messages
+    )
+
+
+def test_main_unknown_command_at_the_interruption_prompt(capsys, tmp_path, monkeypatch):
+    """An unknown slash command is reported at the interrupt prompt too.
+
+    It does not continue the agent on its own (only /compact does): the
+    run keeps the idle prompt, so only the first run happened here.
+    """
+    runs, stack = _interrupt_with_command(monkeypatch, "/bogus")
+    with stack:
+        main()
+
+    out = capsys.readouterr().out
+    assert "Unknown command '/bogus'" in out
+    # The command was not delivered to the model as a message and did
+    # not trigger another agent run.
+    assert len(runs) == 1
+    assert not any(
+        msg.get("content") == "/bogus" for messages in runs for msg in messages
+    )
+
+
+def test_main_compact_at_the_interruption_prompt_continues_without_idle_prompt(
+    capsys, monkeypatch
+):
+    """Regression: /compact at the interrupt prompt continued the loops.
+
+    The reported flow: the run is interrupted, /compact is typed at the
+    "interrupt (add context ...)" prompt (then an empty line); the agent
+    must continue right away - no idle "> " prompt in between, no
+    /continue needed.
+    """
+    real_compactor = Compactor
+    runs = []
+    prompted = []
+    seen_at_second_run = []
+
+    def make_compactor(client, model, max_context=None, **kwargs):
+        kwargs.setdefault("min_remaining", 5)
+        kwargs.setdefault("keep_recent", 2)
+        return real_compactor(
+            fake_client("## Primary Goal\nforced checkpoint"), model, 100, **kwargs
+        )
+
+    def on_run(n, messages):
+        if n == 1:
+            # The key press arrives while the first run is active; the
+            # follow-up context is asked at the next safe point (the
+            # patched prompt answers with ``/compact``).
+            FakeListener.last_instance._request.request("")
+            # A small history: enough turns for /compact to remove the
+            # middle slice.
+            messages.append({"role": "assistant", "content": "turn one"})
+            messages.append({"role": "user", "content": "follow up"})
+            messages.append({"role": "assistant", "content": "turn two"})
+        elif n == 2:
+            # The continuation run started right after the compaction:
+            # the idle prompt was never shown in between.
+            seen_at_second_run.append(list(prompted))
+
+    def fake_input(prompt=""):
+        prompted.append(prompt)
+        raise EOFError  # end the loop right after the idle prompt
+
+    runs, stack = _interrupt_with_command(
+        monkeypatch, "/compact", runs=runs, inputs=fake_input, on_run=on_run
+    )
+    stack.enter_context(
+        mock.patch("coding_harness.main.Compactor", side_effect=make_compactor)
+    )
+    with stack:
+        main()
+
+    out = capsys.readouterr().out
+    assert "Compacted the conversation history" in out
+    # The agent continued right after the compaction: a second run
+    # happened without the idle prompt shown in between (the idle prompt
+    # only appears after that run finished, and the EOF input ends it).
+    assert len(runs) == 2
+    assert seen_at_second_run == [[]]
+    # The only prompt was the idle one after the continuation run.
+    assert prompted == ["> "]
+
+
+def test_run_command_returns_false_for_plain_text():
+    """_run_command reports non-commands (False) to the caller."""
+    from coding_harness.main import _run_command
+
+    compactor = Compactor(mock.MagicMock(), "m", 100000)
+    assert _run_command("hello", compactor, [], LoopGuard()) is False
 
 
 def test_main_interactive_eof_exits(capsys):
@@ -1877,7 +2136,7 @@ def test_repair_tool_responses_adds_missing_tools():
 
 
 def test_repair_tool_responses_leaves_complete_history():
-    from coding_harness.main import repair_tool_responses
+    from coding_harness.main import repair_tool_responses  # re-exported
 
     messages = [
         {"role": "user", "content": "goal"},
@@ -2497,7 +2756,6 @@ def _fake_client():
 
 def _main_env(monkeypatch, client, runs, on_run=None, inputs=None):
     """Patch main()'s collaborators; returns (ExitStack, main module)."""
-    from contextlib import ExitStack
 
     from coding_harness import main as main_module
 
@@ -2519,9 +2777,14 @@ def _main_env(monkeypatch, client, runs, on_run=None, inputs=None):
         mock.patch("coding_harness.main.run_agent", side_effect=fake_run_agent)
     )
     stack.enter_context(mock.patch("coding_harness.main.time.sleep", lambda s: None))
-    stack.enter_context(
-        mock.patch("builtins.input", side_effect=inputs if inputs else EOFError)
-    )
+    if callable(inputs):
+        # A callable is used directly as the input() replacement (its
+        # return value is the typed prompt, EOFError ends the loop).
+        stack.enter_context(mock.patch("builtins.input", new=inputs))
+    else:
+        stack.enter_context(
+            mock.patch("builtins.input", side_effect=inputs if inputs else EOFError)
+        )
     return stack, main_module
 
 

@@ -237,7 +237,7 @@ def ask_interruption(request: InterruptRequest, lines: list[str] | None = None) 
     ``lines`` optionally collects the typed lines (used by the tests);
     the prompt actually shown is returned.
     """
-    prompt = "interrupt (add context, empty line to finish): "
+    prompt = "interrupt (add context or /command, empty line to finish): "
     text = _ask_message(lines if lines is not None else [], prompt)
     request.request(text)
     request.ask_context()

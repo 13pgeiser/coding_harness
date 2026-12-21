@@ -76,6 +76,12 @@ with **Ctrl-C or ESC** (see `coding_harness/interrupt.py`):
   conversation and the agent continues right away — the same way a
   follow-up prompt continues it. A press without a terminal (piped stdin)
   just stops the run after the current step.
+- Slash commands work at this prompt too: `/compact`, `/exit` and unknown
+  commands are handled right there (like at the `> ` prompt) instead of
+  being delivered to the model — e.g. `/compact` typed at the interrupt
+  prompt forces a compaction immediately and the agent continues right
+  after it (the loops keep going without an idle prompt; no `/continue`
+  needed).
 - The key listener puts the terminal into cbreak mode with **ISIG off**
   (so Ctrl-C arrives as a key press instead of a SIGINT) and is armed
   **synchronously on the main thread** around every phase where an
@@ -131,8 +137,10 @@ the token budget (`coding_harness/compaction.py`):
 - When compaction triggers, the loop-detection action window in
   `guard.py` is cleared: the model continues from the checkpoint, so the
   harness restarts "fresh".
-- **Manual compaction** (`/compact`): in the interactive follow-up loop the
-  user can force a compaction at any point with the `/compact` command.
+- **Manual compaction** (`/compact`): the user can force a compaction at
+  any point with the `/compact` command — at the `> ` follow-up prompt or
+  at the interruption prompt (the "add context" prompt after a Ctrl-C/ESC
+  press, where it also continues the agent right away).
   `Compactor.force_compact()` bypasses the budget check and compacts the
   history immediately (same protected context, same safety guarantees: if
   nothing removable is left between the protected head and the recent
@@ -140,6 +148,11 @@ the token budget (`coding_harness/compaction.py`):
   untouched and nothing is shown). The automatic compaction keeps working
   when the user does nothing. After a forced compaction the loop-detection
   window is cleared like after an automatic one.
+- **Progress notice**: whenever a compaction really starts (automatic or
+  forced, after the "nothing removable" no-op check), the cyan message
+  `"Compaction in progress..."` is printed — pruning and the (possibly
+  chunked) summarization calls can take a while, and the notice tells the
+  user the harness is working instead of looking stuck.
 
 ## Resumable sessions
 
@@ -248,7 +261,9 @@ Command line parameters (via `make run` / `python -m coding_harness`):
   follow-up prompt. Follow-up inputs continue the same conversation (the
   default prompt is only sent once). Commands start with `/`; `/exit` leaves
   the loop, `/compact` forces a context compaction right now (the automatic
-  compaction still triggers on its own). Ctrl-D / Ctrl-C also exit.
+  compaction still triggers on its own). Both commands also work at the
+  interruption ("add context") prompt of an interrupted run. Ctrl-D /
+  Ctrl-C also exit.
 - `--step-timeout`: Cancel any agent step that takes longer than this many
   seconds. Default: `1800`.
 - `--max-context`: Maximum context window in tokens for client-side

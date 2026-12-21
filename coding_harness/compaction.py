@@ -506,6 +506,48 @@ class SessionLog:
         self._events = []
 
 
+def repair_tool_responses(messages: list) -> None:
+    """Complete assistant tool calls whose tool responses are missing.
+
+    An interrupted run can leave a ``tool_calls`` assistant message whose
+    ``tool`` responses were never executed (a crash, a Ctrl-C between the
+    tool calls, or a compaction that dropped one of the responses).
+    Inference servers reject such a history (HTTP 400: "an assistant
+    message that made tool calls cannot be continued"), so every missing
+    response is completed with an error message here: the conversation
+    stays valid and the model can re-run the call if it needs the result.
+
+    Used both when a resumed session is replayed (an interrupted tool
+    execution) and after every compaction (the recent slice is kept
+    verbatim and may hold an incomplete tool group of its own).
+    """
+    responded: set = {
+        m.get("tool_call_id")
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "tool"
+    }
+    for message in messages:
+        if not (isinstance(message, dict) and message.get("role") == "assistant"):
+            continue
+        for call in message.get("tool_calls") or []:
+            call_id = call.get("id")
+            if call_id is None or call_id in responded:
+                continue
+            responded.add(call_id)
+            name = (call.get("function") or {}).get("name", "the tool")
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": (
+                        f"Error: the result of {name} was never recorded: the "
+                        "previous run was interrupted during tool execution. "
+                        "Re-run the call if you still need its result."
+                    ),
+                }
+            )
+
+
 def summary_hash(text: str) -> str:
     """SHA-256 of a checkpoint summary (stamped into the session log)."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -557,7 +599,11 @@ class Compactor:
     # --- compaction -------------------------------------------------------------
 
     def force_compact(
-        self, messages: list, prompt_tokens: int | None = None, on_summary=None
+        self,
+        messages: list,
+        prompt_tokens: int | None = None,
+        on_summary=None,
+        on_start=None,
     ) -> bool:
         """Compact ``messages`` regardless of the budget (the ``/compact``
         command).
@@ -565,21 +611,33 @@ class Compactor:
         True when the history was modified; False when it cannot be
         compacted (too short, or nothing removable between the protected
         head and the recent messages) - the automatic thresholds play no
-        role here.
+        role here. ``on_start`` (optional) is called when the compaction
+        really begins (the no-op cases never fire it), so the UI can show
+        a progress message while the potentially long work runs.
         """
-        return self._compact(messages, prompt_tokens, on_summary, force=True)
+        return self._compact(
+            messages, prompt_tokens, on_summary, force=True, on_start=on_start
+        )
 
     def compact(
-        self, messages: list, prompt_tokens: int | None = None, on_summary=None
+        self,
+        messages: list,
+        prompt_tokens: int | None = None,
+        on_summary=None,
+        on_start=None,
     ) -> bool:
         """Compact ``messages`` in place if the budget is exceeded.
 
         ``messages[0]`` (the system prompt) and ``messages[1]`` (the
         initial user goal) are always kept verbatim. Returns True when
         the history was modified. ``on_summary`` (optional) receives the
-        checkpoint markdown so the UI can display it.
+        checkpoint markdown so the UI can display it; ``on_start``
+        (optional) is called when the compaction really begins, so the
+        UI can show a progress message during the (potentially long) work.
         """
-        return self._compact(messages, prompt_tokens, on_summary, force=False)
+        return self._compact(
+            messages, prompt_tokens, on_summary, force=False, on_start=on_start
+        )
 
     def _compact(
         self,
@@ -587,6 +645,7 @@ class Compactor:
         prompt_tokens: int | None = None,
         on_summary=None,
         force: bool = False,
+        on_start=None,
     ) -> bool:
         """The shared compaction body (see :meth:`compact`/:meth:`force_compact`).
 
@@ -609,6 +668,12 @@ class Compactor:
             # Nothing removable between the protected head and the recent
             # messages: the history is all critical context.
             return False
+
+        # The compaction really starts now: report it before the (potentially
+        # long) pruning and summarization so the user sees that something is
+        # happening instead of a seemingly stuck terminal.
+        if on_start is not None:
+            on_start()
 
         # Local estimate before pruning: used to translate the pruning
         # reduction into the proxy's scale (see below).
@@ -680,6 +745,14 @@ class Compactor:
         head = messages[:boundary]
         summary_message = {"role": "user", "content": _SUMMARY_NOTE + summary}
         messages[:] = [*head, summary_message, *messages[recent_start:]]
+
+        # The recent slice is kept verbatim and may hold an incomplete
+        # tool group of its own (an interrupted run: the assistant
+        # called two tools but only the first response was executed).
+        # Such a history is rejected by inference servers (HTTP 400), so
+        # the missing tool responses are completed right here - the same
+        # repair the resume path performs.
+        repair_tool_responses(messages)
 
         # Show what the conversation becomes after compaction: the
         # system prompt and the initial goal are kept at the top.
