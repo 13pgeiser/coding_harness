@@ -1,10 +1,12 @@
 """The agent's tool implementations and their JSON schemas.
 
-Five tools are offered to the model (see :data:`tools`): ``run_shell``,
-``write_file``, ``read_file``, ``edit_file`` and ``multi_edit``. Every
-tool maps its arguments to a :class:`coding_harness.ui.ToolOutput`:
-``content`` is fed back to the model, ``display`` is the rich renderable
-shown to the human.
+Six tools can be offered to the model (see :data:`tools`): ``run_shell``,
+``write_file``, ``read_file``, ``edit_file``, ``multi_edit`` and
+``question``. The ``question`` tool is interactive-only: it is dropped
+from the advertised list when the run is non-interactive (``--exit`` or
+no tty), see :func:`advertised_tools`. Every tool maps its arguments to
+a :class:`coding_harness.ui.ToolOutput`: ``content`` is fed back to the
+model, ``display`` is the rich renderable shown to the human.
 """
 
 import json
@@ -12,6 +14,7 @@ import os
 import select
 import signal
 import subprocess
+import sys
 from typing import Any
 
 from coding_harness import guard as guard_module
@@ -28,7 +31,7 @@ DRAIN_TIMEOUT = 5
 # Maximum number of tokens of tool output fed back to the model.
 MAX_TOOL_TOKEN = 16384
 
-# The path parameter is shared by four of the five tools.
+# The path parameter is shared by four of the five file tools.
 _PATH_PARAM = {"type": "string", "description": "File path"}
 
 
@@ -130,7 +133,55 @@ tools: list[dict[str, Any]] = [
         },
         ["path", "edits"],
     ),
+    _fn(
+        "question",
+        "Ask the user a question and wait for the answer (interactive "
+        "sessions only). Use it sparingly: ask about things the repository "
+        "cannot answer - undocumented conventions, missing prerequisites, "
+        "requirements decisions - and prefer one short batch of questions "
+        "over several rounds.",
+        {
+            "question": {
+                "type": "string",
+                "description": "The question to ask the user",
+            },
+        },
+        ["question"],
+    ),
 ]
+
+# The name of the interactive-only question tool.
+QUESTION_TOOL = "question"
+
+
+def interactive_available() -> bool:
+    """Whether the session can interact with the user (stdin is a tty).
+
+    The question tool is offered to the model only then: without a
+    terminal (``--exit`` runs, piped stdin) there is nobody to answer,
+    so the tool would deadlock the run.
+    """
+    try:
+        return bool(sys.stdin.isatty())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def advertised_tools(interactive: bool | None = None) -> list:
+    """The tool list advertised to the model for this session.
+
+    The interactive-only ``question`` tool is dropped when the session is
+    non-interactive (``--exit`` or no tty - ``interactive`` may be passed
+    explicitly, e.g. by the tests). The full :data:`tools` list is
+    returned unchanged (same object) when every tool is advertised.
+    """
+    if interactive is None:
+        interactive = interactive_available()
+    if interactive and all(t["function"]["name"] in _TOOL_FUNCTIONS for t in tools):
+        # Keep the original list object as long as every advertised tool
+        # has a runtime handler (a caller-supplied list may omit one).
+        return tools
+    return [t for t in tools if t["function"]["name"] != QUESTION_TOOL]
 
 
 def tool_names(tools_list: list | None = None) -> list[str]:
@@ -390,12 +441,43 @@ def _tool_multi_edit(args: dict) -> ui.ToolOutput:
     )
 
 
+def question_prompt() -> str:
+    """The prompt shown when the model asks a question via the tool."""
+    return "question (your answer goes to the model, empty line to finish): "
+
+
+def _tool_question(args: dict) -> ui.ToolOutput:
+    """Ask the user a question (interactive sessions only) and wait.
+
+    The answer is read as multi-line free text: empty lines end the
+    input. The question is shown in a violet box (like a model message),
+    the answer is fed back to the model verbatim.
+    """
+    _require(args, "question")
+    question = args["question"]
+    ui.CONSOLE.print(ui.message_panel(question, title="question"))
+    lines: list[str] = []
+    while True:
+        try:
+            line = input(question_prompt())
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not line:
+            break
+        lines.append(line)
+    answer = "\n".join(lines)
+    if answer:
+        ui.CONSOLE.print(ui.tool_panel(answer, "question: user answer"))
+    return ui.ToolOutput(content=answer or "(the user did not answer)")
+
+
 _TOOL_FUNCTIONS = {
     "run_shell": _tool_run_shell,
     "write_file": _tool_write_file,
     "read_file": _tool_read_file,
     "edit_file": _tool_edit_file,
     "multi_edit": _tool_multi_edit,
+    QUESTION_TOOL: _tool_question,
 }
 
 

@@ -76,12 +76,13 @@ with **Ctrl-C or ESC** (see `coding_harness/interrupt.py`):
   conversation and the agent continues right away — the same way a
   follow-up prompt continues it. A press without a terminal (piped stdin)
   just stops the run after the current step.
-- Slash commands work at this prompt too: `/compact`, `/exit` and unknown
-  commands are handled right there (like at the `> ` prompt) instead of
-  being delivered to the model — e.g. `/compact` typed at the interrupt
-  prompt forces a compaction immediately and the agent continues right
-  after it (the loops keep going without an idle prompt; no `/continue`
-  needed).
+- Slash commands work at this prompt too: `/compact`, `/init`, `/exit`
+  and unknown commands are handled right there (like at the `> ` prompt)
+  instead of being delivered to the model — e.g. `/compact` typed at the
+  interrupt prompt forces a compaction immediately and the agent
+  continues right after it (the loops keep going without an idle prompt;
+  no `/continue` needed); `/init` continues the agent with the
+  AGENTS.md refresh prompt right away.
 - The key listener puts the terminal into cbreak mode with **ISIG off**
   (so Ctrl-C arrives as a key press instead of a SIGINT) and is armed
   **synchronously on the main thread** around every phase where an
@@ -246,6 +247,22 @@ The agent (see `coding_harness/tools.py`) can use these tools:
 - `read_file`: Read a file, optionally only a line range (`start_line`/`end_line`, 1-based inclusive).
 - `edit_file`: Replace an exact, unique string in a file (`old_str` -> `new_str`).
 - `multi_edit`: Apply several exact-string replacements to one file atomically (all succeed or none are written).
+- `question`: Ask the user a question and wait for the answer. It is
+  **interactive-only**: the advertised list (`advertised_tools`) drops it
+  when the session cannot interact with the user (`--exit` or stdin is
+  not a tty), so a non-interactive run can never deadlock on an answer.
+  The answer is read as multi-line free text (an empty line ends it) and
+  fed back to the model verbatim; no answer becomes
+  "(the user did not answer)".
+
+## AGENTS.md refresh command
+
+`/init` (at the `> ` follow-up prompt or at the interruption prompt)
+appends the `INIT_PROMPT` user message (`coding_harness/main.py`) asking
+the model to refresh or create `AGENTS.md` right away — investigate the
+repo, extract high-signal facts, ask the user (via the `question` tool)
+only about what the repo cannot answer — and then continues the agent.
+Like `/compact`, it returns `"continue-run"` (no idle prompt in between).
 
 The command line parameters (via `make run` / `python -m coding_harness`)
 are documented for the end user in `README.md` (see "Command line

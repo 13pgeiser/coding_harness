@@ -1,6 +1,7 @@
 """Tests for the low-level helpers and tool implementations in coding_harness.tools."""
 
 import subprocess
+import sys
 from unittest import mock
 
 import pytest
@@ -645,6 +646,99 @@ def test_cap_content_encoder_none(monkeypatch):
     )
     capped = _cap_content("a" * 100)
     assert capped.startswith("[... output truncated to 5 tokens ...]\n")
+
+
+# --- the question tool -------------------------------------------------------
+
+
+def _answer_iter(monkeypatch, answers):
+    """Feed the question tool a fixed list of input() lines.
+
+    The last line must be empty: an empty line ends the answer.
+    """
+    it = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda prompt: next(it))
+
+
+def test_question_schema_is_advertised():
+    schema = next(t for t in tools_module.tools if t["function"]["name"] == "question")
+    assert schema["function"]["parameters"]["required"] == ["question"]
+
+
+def test_tool_question_returns_answer(monkeypatch):
+    """The typed answer is fed back to the model verbatim."""
+    _answer_iter(monkeypatch, ["first line", ""])
+    out = tools_module._tool_question({"question": "Which branch?"})
+    assert out.content == "first line"
+
+
+def test_tool_question_missing_answer(monkeypatch):
+    """An immediate empty line (or EOF) means the user did not answer."""
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    out = tools_module._tool_question({"question": "Which branch?"})
+    assert out.content == "(the user did not answer)"
+    monkeypatch.setattr(
+        "builtins.input", mock.Mock(side_effect=EOFError("done reading"))
+    )
+    out = tools_module._tool_question({"question": "Which branch?"})
+    assert out.content == "(the user did not answer)"
+    monkeypatch.setattr("builtins.input", mock.Mock(side_effect=KeyboardInterrupt))
+    out = tools_module._tool_question({"question": "Which branch?"})
+    assert out.content == "(the user did not answer)"
+
+
+def test_tool_question_requires_question():
+    with pytest.raises(ValueError, match="missing required argument 'question'"):
+        tools_module._tool_question({})
+
+
+def test_execute_tool_question(monkeypatch):
+    _answer_iter(monkeypatch, ["master", ""])
+    out = execute_tool("question", {"question": "Which branch?"})
+    assert out.content == "master"
+
+
+def test_interactive_available(monkeypatch):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    assert tools_module.interactive_available() is True
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert tools_module.interactive_available() is False
+    monkeypatch.setattr(
+        sys.stdin, "isatty", mock.Mock(side_effect=AttributeError("closed"))
+    )
+    assert tools_module.interactive_available() is False
+
+
+def test_advertised_tools_interactive_keeps_everything():
+    listed = tools_module.advertised_tools(interactive=True)
+    assert listed is tools_module.tools
+    assert "question" in tools_module.tool_names(listed)
+
+
+def test_advertised_tools_non_interactive_drops_question():
+    listed = tools_module.advertised_tools(interactive=False)
+    assert "question" not in tools_module.tool_names(listed)
+    assert listed == [
+        t for t in tools_module.tools if t["function"]["name"] != "question"
+    ]
+
+
+def test_advertised_tools_detects_tty(monkeypatch):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    assert tools_module.advertised_tools() is tools_module.tools
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert "question" not in tools_module.tool_names(tools_module.advertised_tools())
+
+
+def test_advertised_tools_without_question_implementation():
+    """A caller-supplied list without the question tool passes through."""
+    only = [t for t in tools_module.tools if t["function"]["name"] != "question"]
+    original = tools_module.tools
+    tools_module.tools = only
+    try:
+        assert tools_module.advertised_tools(interactive=True) is only
+    finally:
+        tools_module.tools = original
 
 
 def test_execute_tool_caps_output_content(tmp_path):

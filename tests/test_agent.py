@@ -32,7 +32,7 @@ from coding_harness.main import (
     parse_args,
     run_agent,
 )
-from coding_harness.tools import tools
+from coding_harness.tools import advertised_tools, tools
 from coding_harness.ui import ToolOutput
 
 # --- fake streaming chunks (shared via tests/conftest.py) ------------------
@@ -76,7 +76,9 @@ def test_run_agent_finishes_without_tool_calls(capsys):
 
     kwargs = client.chat.completions.create.call_args.kwargs
     assert kwargs["model"] == "test-model"
-    assert kwargs["tools"] == tools
+    # The tests run without a tty: the interactive question tool is not
+    # advertised (see tools.advertised_tools).
+    assert kwargs["tools"] == advertised_tools(interactive=False)
     assert kwargs["stream"] is True
     assert kwargs["stream_options"] == {"include_usage": True}
     messages = kwargs["messages"]
@@ -1436,6 +1438,33 @@ def test_main_compact_command_at_the_interruption_prompt(capsys, tmp_path, monke
     )
     assert not any(
         msg.get("content") == "compacted" for messages in runs for msg in messages
+    )
+
+
+def test_main_init_command_at_the_interruption_prompt(tmp_path, monkeypatch):
+    """/init typed at the interrupt prompt appends the AGENTS.md prompt.
+
+    The command is a harness command (like /compact): it is not delivered
+    to the model, but it appends a user message asking the model to
+    refresh AGENTS.md, and the agent continues right away (second run).
+    """
+    from coding_harness.main import INIT_PROMPT
+
+    runs = []
+    _, stack = _interrupt_with_command(monkeypatch, "/init", runs=runs)
+    with stack:
+        main()
+
+    # Two runs happened: the interrupted one and the /init continuation.
+    assert len(runs) == 2
+    # The second run's history contains the AGENTS.md prompt ...
+    assert any(
+        msg.get("role") == "user" and msg.get("content") == INIT_PROMPT
+        for msg in runs[1]
+    )
+    # ... and the command itself was never delivered verbatim.
+    assert not any(
+        msg.get("content") == "/init" for messages in runs for msg in messages
     )
 
 

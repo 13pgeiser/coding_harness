@@ -29,6 +29,7 @@ from coding_harness.retry import retry_request as _retry_request
 from coding_harness.tools import (
     SHELL_TIMEOUT,
     _tool_call_state,
+    advertised_tools,
     tool_names,
     tools,
 )
@@ -38,6 +39,48 @@ from coding_harness.ui import ToolOutput
 # proxy must not hang the run indefinitely (the streaming loop enforces
 # the much shorter per-step deadline on top of it).
 CLIENT_TIMEOUT = 60.0
+# Prompt of the /init command: it asks the model to (re)create and keep
+# AGENTS.md up to date (see the command handling in _run_command).
+INIT_PROMPT = """\
+Refresh or create `AGENTS.md`
+
+ — improve it in place, preserving verified guidance, cutting fluff,
+ and reconciling with the current code.
+
+**Investigate:**
+
+- Start with the highest-value sources — README, manifests,
+  workspace/lockfiles, build/test/lint/typecheck config, CI and
+  pre-commit config, existing instruction files (AGENTS.md,
+  CLAUDE.md, cursor/copilot rules), and repo-local OpenCode config.
+  Only if still unclear, read a few representative files showing
+  how the system is wired. Trust executable config over prose docs.
+
+**Extract:**
+
+- Only facts an agent would otherwise miss — exact and non-obvious
+  commands (including single-test/focused verification and required
+  ordering), package/monorepo boundaries and real entrypoints,
+  toolchain quirks (codegen, migrations, artifacts, env loading),
+  test prerequisites and quirks, and constraints worth carrying over
+  from existing instruction files.
+
+**Questions:**
+
+- Ask only for things the repo cannot answer (undocumented conventions,
+  branch/PR/release expectations, missing prerequisites) — one short
+  batch max, via the question tool.
+
+**Writing rules:**
+
+- Keep only high-signal, repo-specific content: commands agents would
+  guess wrong, non-obvious architecture notes, deviations from
+  framework defaults, setup/env gotchas, references to authoritative
+  instruction sources. Omit generic advice, tutorials, exhaustive trees,
+  obvious conventions, unverifiable claims, and content better placed
+  elsewhere. When in doubt, omit. Short sections and bullets; scale
+  length to repo complexity.
+"""
 # Name of the session file the conversation exchanges are logged to.
 SESSION_FILE = ".coding_harness_session.jsonl"
 # Pause (seconds) after the "not inside a Docker container" warning banner,
@@ -58,11 +101,14 @@ def _open_stream(client, model: str, messages: list, tools_list):
 
 
 def _iter_completion_stream(client, model: str, messages: list, tools_list=None):
-    """Open the completion stream, retrying transient failures."""
+    """Open the completion stream, retrying transient failures.
+
+    ``tools_list`` defaults to the full :data:`~coding_harness.tools.tools`
+    list; :func:`run_agent` passes the session's advertised tools (the
+    interactive-only question tool is dropped for non-interactive runs).
+    """
     return _retry_request(
-        lambda: _open_stream(
-            client, model, messages, tools_list if tools_list is not None else tools
-        )
+        lambda: _open_stream(client, model, messages, tools_list or tools)
     )
 
 
@@ -381,7 +427,9 @@ def run_agent(
         # A budget without an explicit compactor: measure and compact with
         # a default one (no session log).
         compactor = Compactor(client, model, max_context)
-    tools_list = tools
+    # The interactive-only question tool is advertised only when the
+    # session can interact with the user (tty stdin - not --exit).
+    tools_list = advertised_tools(tools_module.interactive_available())
     if loop_guard is not None and loop_guard.reflection_required():
         # The reflection lock engaged: the model must reply with text only.
         tools_list = guard_tools_parameter(tools, loop_guard)
@@ -774,10 +822,10 @@ def _run_command(
 
     Returns ``"continue"`` (keep the loop going - at the idle ``> ``
     prompt), ``"continue-run"`` (keep going *and* run the agent again
-    right away, without the idle prompt: ``/compact`` at the
-    interruption prompt), ``"exit"`` (leave the loop) or ``False`` (the
-    command was not a slash command at all - the caller treats it as a
-    regular follow-up prompt).
+    right away, without the idle prompt: ``/compact`` and ``/init`` at
+    the interruption prompt), ``"exit"`` (leave the loop) or ``False``
+    (the command was not a slash command at all - the caller treats it
+    as a regular follow-up prompt).
 
     Commands are accepted wherever an interactive prompt is read: the
     idle ``> `` prompt *and* the follow-up context of an interrupted
@@ -798,6 +846,14 @@ def _run_command(
                 "[yellow]Nothing to compact: the history is too "
                 "short, or it is all critical context.[/yellow]"
             )
+        return "continue-run"
+    if command == "/init":
+        # Ask the model to (re)create AGENTS.md right away: the prompt
+        # is appended to the history, so both the idle prompt and the
+        # interruption prompt continue the agent with it.
+        messages.append({"role": "user", "content": INIT_PROMPT})
+        if compactor.session_log is not None:
+            compactor.session_log.log_message(messages[-1])
         return "continue-run"
     ui.CONSOLE.print(f"[red]Unknown command '{command}'. Type /exit to quit.[/red]")
     return "continue"
@@ -866,6 +922,9 @@ def main() -> None:
     task_md = os.path.exists("TASK.md")
     extra = ""
     interrupt = InterruptRequest()
+    # The question tool is offered only when the session can interact
+    # with the user: not with --exit and not without a tty.
+    interactive = not args.exit and tools_module.interactive_available()
     # One listener serves the whole session. It is armed (cbreak mode on,
     # on this thread - a background setup would race against the first
     # key press and SIGINT-abort the run) around every phase where an
@@ -882,7 +941,11 @@ def main() -> None:
         prompt = f"You are {model}, an expert senior software engineer.\n"
         prompt += "Your goal is to provide accurate, production-ready code and concise technical guidance.\n"
         prompt += f"Current directory: {os.getcwd()}\n"
-        prompt += f"You can use the following tools: {', '.join(tool_names())}\n"
+        prompt += (
+            "You can use the following tools: "
+            + ", ".join(tool_names(advertised_tools(interactive)))
+            + "\n"
+        )
         prompt += f"Note: run_shell commands are executed with a timeout of {SHELL_TIMEOUT}s.\n"
         prompt += "Read AGENTS.md if it exists.\n"
 
@@ -1009,8 +1072,8 @@ def main() -> None:
     # The loop is entered when the run was interactive (TASK.md or a prompt
     # was used) or when a previous session was resumed. A /exit typed at
     # an idle prompt sets ``exit_requested``, which ends the loop.
-    interactive = initial_messages is not None or bool(task_md or extra)
-    while not args.exit and interactive and not exit_requested:
+    interactive_session = initial_messages is not None or bool(task_md or extra)
+    while not args.exit and interactive_session and not exit_requested:
         # A queued press (during the run or an empty one) is consumed
         # here: its message - if any - continues the conversation
         # instead of the idle prompt. A queued command is handled

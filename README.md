@@ -96,6 +96,14 @@ The following slash commands are understood at the prompt:
 - `/exit` — leave the loop and quit.
 - `/compact` — force a context compaction right now (the automatic
   compaction still triggers on its own).
+- `/init` — ask the model to refresh or create `AGENTS.md` right away:
+  a detailed prompt is appended to the conversation and the agent
+  continues immediately (at the interruption prompt too).
+
+The model can also **ask you questions** with its `question` tool: your
+answer is fed back to the model verbatim. The tool is offered only when
+the session is interactive (a terminal with `--exit` not given); in
+`--exit` or piped-stdin runs it is not advertised.
 
 Ctrl-D / Ctrl-C also exit.
 
