@@ -1675,6 +1675,55 @@ def test_main_init_command_at_the_interruption_prompt(tmp_path, monkeypatch):
     )
 
 
+def test_main_init_command_at_the_idle_prompt(tmp_path, monkeypatch):
+    """/init typed at the idle prompt continues the agent right away.
+
+    Regression: /init only appended the AGENTS.md refresh prompt and
+    returned to the idle "> " prompt, so the command never started a
+    run - it appeared to do nothing. It must continue the agent with
+    the prompt right away (a second run whose history carries the
+    INIT_PROMPT), without delivering the command verbatim.
+    """
+    from coding_harness.main import INIT_PROMPT
+
+    monkeypatch.chdir(tmp_path)
+    runs = []
+
+    def fake_run_agent(client, model, messages, *args, **kwargs):
+        runs.append(list(messages))
+
+    with (
+        mock.patch.object(
+            sys, "argv", ["coding_harness", "--model", "m", "--prompt", "p"]
+        ),
+        mock.patch.object(sys, "stdin", _FakeStdin(is_tty=False)),
+        mock.patch(
+            "coding_harness.main.OpenAI",
+            return_value=mock.MagicMock(
+                models=mock.MagicMock(
+                    list=mock.Mock(
+                        return_value=mock.MagicMock(data=[SimpleNamespace(id="m")])
+                    )
+                )
+            ),
+        ),
+        mock.patch("coding_harness.main.run_agent", side_effect=fake_run_agent),
+        mock.patch("coding_harness.main.session_path", return_value=None),
+        mock.patch("builtins.input", side_effect=["/init", "/exit"]),
+    ):
+        main()
+
+    # Two runs happened: the initial one and the /init continuation.
+    assert len(runs) == 2
+    # The second run's history ends with the AGENTS.md refresh prompt ...
+    assert runs[1][-1]["role"] == "user"
+    assert runs[1][-1]["content"] == INIT_PROMPT
+    # ... and the command itself was never delivered verbatim.
+    assert not any(
+        msg.get("content") == "/init" for messages in runs for msg in messages
+    )
+
+
 def test_main_exit_command_at_the_interruption_prompt(tmp_path, monkeypatch):
     """The /exit command typed at the interrupt prompt leaves the loop."""
     runs, stack = _interrupt_with_command(monkeypatch, "/exit")

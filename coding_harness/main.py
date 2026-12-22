@@ -437,6 +437,11 @@ def _compact_started() -> None:
 def _force_compaction(compactor: Compactor, messages: list, loop_guard=None) -> bool:
     """Handle the ``/compact`` command: compact the history right now.
 
+    Note: the ``/compact`` command returns ``"continue-run"`` only at
+    the interruption prompt; at the idle ``> `` prompt it returns
+    ``"continue"`` (the run already finished - only ``/init`` starts a
+    run from there). See :func:`_run_command`.
+
     The automatic thresholds play no role (the user forces the
     compaction); the automatic compaction still triggers on its own when
     the user does nothing. Returns True when the history was compacted.
@@ -895,15 +900,24 @@ def _run_command(
     compactor: Compactor,
     messages: list,
     loop_guard: guard_module.LoopGuard | None,
+    idle: bool = False,
 ) -> str | bool:
     """Handle one slash command from the interactive prompt.
 
     Returns ``"continue"`` (keep the loop going - at the idle ``> ``
     prompt), ``"continue-run"`` (keep going *and* run the agent again
-    right away, without the idle prompt: ``/compact`` and ``/init`` at
-    the interruption prompt), ``"exit"`` (leave the loop) or ``False``
-    (the command was not a slash command at all - the caller treats it
-    as a regular follow-up prompt).
+    right away, without the idle prompt: ``/init`` at either prompt;
+    ``/compact`` only at the interruption prompt, not at the idle
+    one), ``"exit"`` (leave the loop) or ``False`` (the command was
+    not a slash command at all - the caller treats it as a regular
+    follow-up prompt).
+
+    ``idle`` marks the idle ``> `` prompt (the run already finished
+    and nothing is queued): ``/compact`` there only reports the
+    compaction and stays idle - the automatic compaction keeps working
+    when the user does nothing. At the interruption prompt
+    (``idle=False``) ``/compact`` and ``/init`` both continue the
+    agent right away.
 
     Commands are accepted wherever an interactive prompt is read: the
     idle ``> `` prompt *and* the follow-up context of an interrupted
@@ -924,7 +938,12 @@ def _run_command(
                 "[yellow]Nothing to compact: the history is too "
                 "short, or it is all critical context.[/yellow]"
             )
-        return "continue-run"
+        # At the idle prompt the run already finished: the compaction
+        # is only reported and the loop stays idle (the automatic
+        # compaction keeps working when the user does nothing). At the
+        # interruption prompt the agent continues right away (the loops
+        # keep going without the idle prompt - no /continue needed).
+        return "continue" if idle else "continue-run"
     if command == "/init":
         # Ask the model to (re)create AGENTS.md right away: the prompt
         # is appended to the history, so both the idle prompt and the
@@ -1098,10 +1117,10 @@ def main() -> None:
             listener.disarm()
         return True
 
-    def _handle_command(command: str) -> str | None:
+    def _handle_command(command: str, idle: bool = False) -> str | None:
         """Handle a slash command: "continue"/"continue-run"/"exit", or
         None when the text is not a slash command at all."""
-        result = _run_command(command, compactor, messages, loop_guard)
+        result = _run_command(command, compactor, messages, loop_guard, idle=idle)
         return None if result is False else str(result)
 
     def _continue_with_queued_message() -> bool:
@@ -1174,10 +1193,16 @@ def main() -> None:
             break
         if not command:
             continue
-        action = _handle_command(command)
+        action = _handle_command(command, idle=True)
         if action == "exit":
             exit_requested = True
             break
+        if action == "continue-run":
+            # The command asked for a run right away (/init): the agent
+            # continues with the appended prompt, no idle prompt in
+            # between.
+            _run_agent()
+            continue
         if action:
             # A slash command (handled by _handle_command): continue.
             continue
