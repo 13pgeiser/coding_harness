@@ -1,48 +1,87 @@
 """Loop & repetition detection: the harness acts as a referee for the model.
 
+The detectors are deliberately progress-aware: repetition alone is not a
+loop. A repeat is only *blocked* when the model made no observable progress
+between the two calls (no file change by a file-modifying tool) *and* the
+repeat is not the first offense of its kind (a first offense is only a
+soft warning), so the common run -> fix -> rerun cycle stays free and each
+false positive costs less context.
+
 Four detectors watch the tool calls of a run:
 
-* :class:`ActionTracker` — blocks an identical tool call (same name + exact
-  arguments) when it is repeated within the last ``window`` actions.
-* :class:`NearRepeatTracker` — blocks a near-duplicate tool call: a long
-  ``run_shell`` command that is almost identical (>= ``NEAR_REPEAT_RATIO``)
-  to one in the recent window catches loops where the model keeps editing
-  the same script with a one-token tweak instead of changing strategy.
-* :class:`OscillationTracker` — flags a cycle of file states (A -> B -> A)
-  for file-modifying tools, based on the file hashes across turns.
-* :class:`ErrorTracker` — flags when the same error output (e.g. a compiler
-  error or stack trace) appears ``repeat_limit`` times in a row.
+* :class:`LoopGuard` — blocks an identical tool call (same name + exact
+  arguments) repeated within the recent window when it is not progress-
+  justified (see above). The window is shorter for read-only calls, which
+  legitimately repeat (re-reading a file after an external change).
+* :class:`LoopGuard` (near-duplicate check) — blocks a near-duplicate
+  tool call: a long ``run_shell`` command that is almost identical
+  (>= ``NEAR_REPEAT_RATIO``) to one in the recent window catches loops
+  where the model keeps tweaking the same script instead of changing
+  strategy. Only the *command part* of the arguments is compared.
+* :class:`LoopGuard` (oscillation check) — warns about a cycle of file
+  states (A -> B -> A) for file-modifying tools, but only when other
+  actions happened in between (a plain undo is legitimate).
+* :class:`LoopGuard` (error check) — flags when the same error output
+  (e.g. a compiler error or stack trace) appears ``repeat_limit`` times
+  in a row; then only a retry of the *same failing action* is blocked,
+  never an unrelated tool call.
 
-:func:`detect` turns a detected loop into a ``LoopAction``:
+:func:`inject_intervention` turns a detected loop into a system-style
+intervention message for the conversation history, and :func:`prune_context`
+prunes stale tool results from the context — but pruning is reserved for
+confirmed loops (second offenses, error loops, oscillation cycles), never
+for the first detected repeat.
 
-* a system-style intervention message for the conversation history
-  (:func:`inject_intervention`),
-* pruning of stale tool results from the context (:func:`prune_context`),
-* after ``edit_lock_after`` interventions on the same run, the
-  file-modifying tools are disabled (:meth:`LoopGuard.tools_disabled`),
-  forcing a text-only reflection or diagnosis.
+After three interventions on the same tool *without any successful,
+different result in between*, the file-modifying tools are disabled
+(:meth:`LoopGuard.tools_disabled`), forcing a text-only reflection or
+diagnosis. A successful, different result decays the count again.
 """
 
 import difflib
 import hashlib
 import json
+import os
 import re
 from collections import deque
 from collections.abc import Callable
 
 from coding_harness.compaction import PRUNED_PLACEHOLDER
 
-# Maximum number of recent actions inspected by the identical-action detector.
-ACTION_WINDOW = 10
-# Number of consecutive identical error outputs that count as a loop.
-ERROR_REPEAT_LIMIT = 3
+
+def _env_int(name: str, default: int) -> int:
+    """Read an integer tuning knob from the environment (fallback: default)."""
+    try:
+        return int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    """Read a float tuning knob from the environment (fallback: default)."""
+    try:
+        return float(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+# Maximum number of recent actions inspected by the identical-action
+# detector (env: CODING_HARNESS_ACTION_WINDOW).
+ACTION_WINDOW = _env_int("CODING_HARNESS_ACTION_WINDOW", 10)
+# Shorter window for read-only tool calls: they legitimately repeat
+# (re-reading a file after an external change), so they need less history.
+READONLY_WINDOW = 3
+# Number of consecutive identical error outputs that count as a loop
+# (env: CODING_HARNESS_ERROR_REPEAT_LIMIT).
+ERROR_REPEAT_LIMIT = _env_int("CODING_HARNESS_ERROR_REPEAT_LIMIT", 3)
 # Minimum similarity ratio (0..1) for two tool calls to count as a
 # near-duplicate, and the minimum length of the arguments they must share.
 # The length floor keeps short commands free: "make check" vs "make release"
 # is a legitimate variation, while a near-identical multi-line script is a
 # loop even when its hash differs.
-NEAR_REPEAT_RATIO = 0.85
-NEAR_REPEAT_MIN_LENGTH = 200
+# (env: CODING_HARNESS_NEAR_REPEAT_RATIO / CODING_HARNESS_NEAR_REPEAT_MIN_LENGTH)
+NEAR_REPEAT_RATIO = _env_float("CODING_HARNESS_NEAR_REPEAT_RATIO", 0.85)
+NEAR_REPEAT_MIN_LENGTH = _env_int("CODING_HARNESS_NEAR_REPEAT_MIN_LENGTH", 200)
 
 # Tools that modify files; they are disabled while the reflection lock is on.
 EDIT_TOOLS = frozenset({"write_file", "edit_file", "multi_edit"})
@@ -50,10 +89,22 @@ EDIT_TOOLS = frozenset({"write_file", "edit_file", "multi_edit"})
 # Pruning keeps the newest few tool results verbatim.
 PRUNE_KEEP = 4
 
+
 _EDIT_INTERVENTION = (
     "You have already tried this exact {kind} and it resulted in the same "
     "error. Stop and try a completely different approach, or ask the user "
     "for help."
+)
+_WARNING_INTERVENTION = (
+    "This looks like a loop: you repeated {what} without making progress "
+    "since the last time. If it is intentional, continue; otherwise stop "
+    "and try a completely different approach, or ask the user for help."
+)
+_OSCILLATION_WARNING = (
+    "This looks like a loop: the file '{path}' changed between two states "
+    "and came back - you may be undoing and redoing the same change. If it "
+    "is intentional, continue; otherwise decide on one final state and "
+    "stop alternating."
 )
 _OSCILLATION_INTERVENTION = (
     "The file '{path}' keeps changing between two states: you are undoing "
@@ -170,9 +221,29 @@ class LoopGuard:
         # Raw argument texts of the recent run_shell calls (deque, same
         # maxlen): near-duplicate detection compares texts, not hashes.
         self._shell_args: deque[str] = deque(maxlen=window)
+        # Per-action-key record of the previous result (the error signature
+        # when the call failed, else None): a repeat only counts as a loop
+        # when the previous identical call also failed with the same error.
+        self._key_results: dict[str, str | None] = {}
+        # Offense counters per action key: 0 = warned softly (the repeat ran
+        # anyway), 1 = the next repeat is blocked. Blocked calls never reach
+        # record_result, so the counter only advances on a *new* repeat.
+        self._repeat_counts: dict[str, int] = {}
+        # The near-duplicate detector shares one offense counter per model
+        # (one script, one loop), tracked separately so an exact-repeat
+        # warning does not clear it.
+        self._near_count = 0
+        # Index (into self._actions) of the last recorded file-modifying
+        # call: an edit to the same file as the *immediately preceding*
+        # action is a plain undo, not a state cycle (P7).
+        self._last_edit_index = -1
         self._oscillation: dict[str, tuple[dict, dict]] = {}
+        # Warned-once state per file path: an oscillation cycle warns softly
+        # the first time (P7); only a repeat cycle is blocked.
+        self._oscillation_warned: set[str] = set()
         self._last_signature: str | None = None
         self._last_signature_count = 0
+        self._last_error_key: str | None = None
         self._interventions: dict[str, int] = {}
         self._locked_tools: set[str] = set()
         self._reflection_required = False
@@ -185,9 +256,47 @@ class LoopGuard:
             self._locked_tools |= EDIT_TOOLS
             self._reflection_required = True
 
+    def _clear_shell_window(self) -> None:
+        """Forget the recent run_shell calls (progress: files changed)."""
+        self._actions = deque(
+            (name, key) for name, key in self._actions if name != "run_shell"
+        )
+        self._shell_args.clear()
+
+    def _note_file_change(self, state: dict | None) -> None:
+        """Remember that a file-modifying tool ran (progress since repeats)."""
+        if state:
+            self._clear_shell_window()
+            self._repeat_counts.clear()
+            self._near_count = 0
+
+    def _blocked_message(self, name: str, key: str) -> str:
+        """The message of a blocked call.
+
+        A retry of the last failing action while the error-signature limit
+        is hit is reported as an error loop (P3), so the model learns the
+        command keeps failing with the same error.
+        """
+        if (
+            self._last_signature_count >= self.error_repeat_limit
+            and self._key_results.get(key) is not None
+        ):
+            return _EDIT_INTERVENTION.format(kind="command")
+        return _EDIT_INTERVENTION.format(
+            kind="command" if name == "run_shell" else "edit"
+        )
+
+    def _is_read_only(self, name: str) -> bool:
+        """Whether a tool call is read-only (no file state to compare)."""
+        return name not in EDIT_TOOLS
+
     def note_intervention(self, action: "LoopAction") -> None:
-        """Count a detected loop as an intervention (called by the agent)."""
-        if action.tool_name is not None:
+        """Count a detected loop as an intervention (called by the agent).
+
+        A soft warning is not a confirmed loop yet, so it does not count
+        toward the reflection lock (P4); only confirmed blocks do.
+        """
+        if action.tool_name is not None and action.kind != "warning":
             self._record_intervention(action.tool_name)
 
     # --- public API ------------------------------------------------------------
@@ -199,7 +308,15 @@ class LoopGuard:
 
         ``arguments`` is the raw JSON string the model produced. ``state``
         maps file paths to their hashes before the tool runs; it enables the
-        state-oscillation detector for file-modifying tools.
+        state-oscillation detector for file-modifying tools and counts as
+        observable progress when the hashes differ from the recorded ones.
+
+        A repeat is only blocked (and only then pruned) when it is a
+        confirmed loop: the model made no observable progress since the
+        previous identical call *and* the repeat is not the first offense
+        (the first offense is a soft warning). Read-only calls use a
+        shorter window; once the error-signature limit is hit, only a
+        retry of the same failing action is blocked.
         """
         if not name:
             # Unassembled tool call (no name, often bad JSON): no detection.
@@ -212,7 +329,13 @@ class LoopGuard:
                 tool_name=name,
             )
 
-        # 1. State oscillation: the same file flips between two known states.
+        key = action_key(name, arguments)
+
+        # 1. State oscillation: the same file flips between two known
+        # states. Only flagged when other actions happened in between (a
+        # plain undo of the previous edit is legitimate), and only as a
+        # soft warning the first time. Checked before the exact-repeat
+        # block so a cycle is reported as oscillation, not as a repeat.
         if name in EDIT_TOOLS and state:
             for path, digest in state.items():
                 if digest is None:
@@ -224,50 +347,133 @@ class LoopGuard:
                 # Flag when the file returns to an *older* state that is no
                 # longer the most recent one: a -> b -> ... -> a is a cycle.
                 if digest == state_a and state_a != state_b:
-                    del self._oscillation[path]
+                    # A cycle back to the older state. A plain undo (the
+                    # immediately preceding action was an edit to the same
+                    # file and no cycle has been flagged yet) is legitimate
+                    # work; keep the memory so a later cycle can still be
+                    # seen. Once a cycle has been flagged for this file the
+                    # next return is a confirmed repeat, not an undo.
+                    if (
+                        self._last_edit_index == len(self._actions) - 1
+                        and path not in self._oscillation_warned
+                    ):
+                        continue
+                    if path in self._oscillation_warned:
+                        # The second cycle: block it and clear the memory,
+                        # so a later flip can still be seen (the model may
+                        # legitimately alternate after reflecting).
+                        del self._oscillation[path]
+                        self._oscillation_warned.discard(path)
+                        return LoopAction(
+                            "oscillation",
+                            _OSCILLATION_INTERVENTION.format(path=path),
+                            tool_name=name,
+                            prune=True,
+                        )
+                    self._oscillation_warned.add(path)
                     return LoopAction(
                         "oscillation",
-                        _OSCILLATION_INTERVENTION.format(path=path),
+                        _OSCILLATION_WARNING.format(path=path),
                         tool_name=name,
-                        prune=True,
                     )
 
-        # 2. Identical action repeated within the window.
-        key = action_key(name, arguments)
-        for old_name, old_key in self._actions:
+        # A retry of a failing action while the error limit is hit is the
+        # error loop (P3). It is checked *before* the exact-repeat window
+        # scan so the stale-record cleanup cannot drop the recorded error
+        # result. First warned about (P5), then blocked (P3). The blocked
+        # call is never recorded, so the offense stays until the next
+        # successful (non-error) result of the same key clears it. The key
+        # must have a recorded error result; it need not be the *most recent*
+        # failing action, only one that is known to fail.
+        if (
+            self._last_signature_count >= self.error_repeat_limit
+            and self._key_results.get(key) is not None
+        ):
+            if self._repeat_counts.get(key, 0) == 0:
+                # First retry of the failing action: warn, then block the
+                # next retry (the offense is promoted in record_result).
+                self._repeat_counts[key] = 0
+                return LoopAction(
+                    "warning",
+                    _WARNING_INTERVENTION.format(what="the same failing command"),
+                    tool_name=name,
+                )
+            message = self._blocked_message(name, key)
+            return LoopAction("error", message, tool_name=name, prune=True)
+
+        # 2. Identical action repeated within the window (shorter for
+        # read-only calls: re-reading after an external change is
+        # legitimate work, P2).
+        recent = READONLY_WINDOW if self._is_read_only(name) else self.window
+        duplicate = None
+        for index, (old_name, old_key) in enumerate(self._actions):
             if old_name == name and old_key == key:
-                message = _EDIT_INTERVENTION.format(kind="edit")
-                if name == "run_shell":
-                    message = _EDIT_INTERVENTION.format(kind="command")
-                return LoopAction("repeat", message, tool_name=name, prune=True)
+                if index >= len(self._actions) - recent:
+                    # The repeat is still inside the window: count it.
+                    duplicate = old_key
+                else:
+                    # The duplicate has fallen out of the (shorter) window:
+                    # no offense, but the stale record must not linger.
+                    del self._actions[index]
+                    self._repeat_counts.pop(old_key, None)
+                    self._key_results.pop(old_key, None)
+                break
+        # A repeat inside the window: observable progress (a real file
+        # change) is handled by _note_file_change(), which clears the
+        # offense counters, so a run -> fix -> rerun cycle is never a loop
+        # (P1). A repeat that was already warned about (offense 1) is
+        # blocked without a second warning (P5).
+        if duplicate is not None and self._repeat_counts.get(duplicate, 0) >= 1:
+            message = self._blocked_message(name, key)
+            return LoopAction("repeat", message, tool_name=name, prune=True)
+        # First offense of an identical repeat: a soft warning, the call
+        # runs and nothing is pruned (P5 + P6). The offense is marked right
+        # here; the call then runs and is recorded normally - the *next*
+        # repeat of the same key is blocked (see above).
+        if duplicate is not None:
+            self._repeat_counts[key] = 0
+            what = "the same command" if name == "run_shell" else "the same edit"
+            return LoopAction(
+                "warning",
+                _WARNING_INTERVENTION.format(what=what),
+                tool_name=name,
+            )
 
         # 2b. Near-duplicate run_shell command within the window: the model
         # keeps tweaking the same long script (one constant, one token) instead
-        # of changing its strategy. Only long commands are compared, so short
-        # legitimate variations ("make check" vs "make release") pass.
+        # of changing its strategy. Only long commands are compared (the
+        # *command part* of the arguments, P8), so short legitimate
+        # variations ("make check" vs "make release") pass. A file change in
+        # between (a real fix) clears the shell window, so the run -> fix ->
+        # rerun cycle never trips this detector either.
         if name == "run_shell" and len(arguments) >= NEAR_REPEAT_MIN_LENGTH:
+            new_command = _command_part(arguments)
             for old_arguments in self._shell_args:
+                old_command = _command_part(old_arguments)
                 if (
-                    len(old_arguments) >= NEAR_REPEAT_MIN_LENGTH
+                    len(old_command) >= NEAR_REPEAT_MIN_LENGTH
                     and difflib.SequenceMatcher(
-                        None, old_arguments, arguments, autojunk=False
+                        None, old_command, new_command, autojunk=False
                     ).ratio()
                     >= NEAR_REPEAT_RATIO
                 ):
+                    # First offense: warn softly and mark the offense on the
+                    # warned call's key (offense 0). The warned call runs, so
+                    # record_result promotes that key to 1, and the exact-
+                    # repeat detector blocks the *next* repeat (P5). One
+                    # script, one loop: the near-duplicate detector shares
+                    # the offense counter with the exact detector.
+                    self._repeat_counts[key] = 0
                     return LoopAction(
-                        "repeat",
-                        _EDIT_INTERVENTION.format(kind="command"),
+                        "warning",
+                        _WARNING_INTERVENTION.format(what="a near-identical command"),
                         tool_name=name,
-                        prune=True,
                     )
 
-        # 3. Repeated identical failing output (tracked after execution).
-        if self._last_signature_count >= self.error_repeat_limit:
-            return LoopAction(
-                "error",
-                _EDIT_INTERVENTION.format(kind="command"),
-                tool_name=name,
-            )
+        # 3. Repeated identical failing output (tracked after execution):
+        # only a retry of the same failing action is blocked; every other
+        # tool call stays available (P3). The warn-then-block progression
+        # of a failing retry lives in the early check above (P5).
 
         return None
 
@@ -278,42 +484,74 @@ class LoopGuard:
 
         ``output_content`` is the result fed back to the model (without the
         step duration suffix). Identical error outputs are counted towards
-        the error-signature limit. ``state`` is the pre-call file-hash
-        snapshot passed to :meth:`check`; it is remembered as one of the two
-        states of the file for the oscillation detector.
+        the error-signature limit and the failing action's key is remembered
+        (only its retries are blocked afterwards). ``state`` is the pre-call
+        file-hash snapshot passed to :meth:`check`: when a file actually
+        changed, the run made progress — the shell action window is cleared
+        so the run -> fix -> rerun cycle stays free.
         """
         if not name:
             return
         key = action_key(name, arguments)
+        # A call that ran after a soft warning is now a confirmed offense:
+        # the *next* repeat of the same key is blocked (P5). A fresh key
+        # (the first offense) stays at 0 and is not promoted. The near-
+        # duplicate detector tracks its own offense so an exact-repeat
+        # warning does not clear it (one script, one loop).
+        if self._repeat_counts.get(key) == 0:
+            self._repeat_counts[key] = 1
         self._actions.append((name, key))
         if name == "run_shell":
             self._shell_args.append(arguments)
+        if name in EDIT_TOOLS:
+            # Remember the last edit index: an edit to the same file as the
+            # immediately preceding action is a plain undo (P7).
+            self._last_edit_index = len(self._actions) - 1
 
+        file_changed = False
         if name in EDIT_TOOLS and state:
             before = {
                 path: digest for path, digest in state.items() if digest is not None
             }
+            file_changed = any(
+                digest is not None and digest != self._file_hash(path)
+                for path, digest in before.items()
+            )
             for path, digest in before.items():
                 previous = self._oscillation.get(path)
                 if previous is None:
                     self._oscillation[path] = (digest, digest)
                 else:
-                    state_b = previous[1]
-                    # Remember the current pre-call state as ``b``; only a
-                    # genuinely different state may form the pair, so an
-                    # unchanged file cannot itself form a 2-cycle.
+                    state_a, state_b = previous
+                    if digest == state_a:
+                        # The file returned to the first state of a known
+                        # pair: keep the pair intact so a repeat cycle can
+                        # still be detected (the block clears it).
+                        continue
                     if digest != state_b:
+                        # A genuinely new state: form a new pair from the
+                        # last two distinct states.
                         self._oscillation[path] = (state_b, digest)
+        if file_changed:
+            self._note_file_change(state)
 
         signature = error_signature(output_content)
+        self._key_results[key] = signature
         if signature is None:
             self._last_signature = None
             self._last_signature_count = 0
+            self._last_error_key = None
+            # A successful, different result is progress: the intervention
+            # count of this tool decays (P4).
+            if name in self._interventions:
+                self._interventions[name] = max(0, self._interventions[name] - 1)
         elif signature == self._last_signature:
             self._last_signature_count += 1
+            self._last_error_key = key
         else:
             self._last_signature = signature
             self._last_signature_count = 1
+            self._last_error_key = key
 
     def tools_disabled(self) -> bool:
         """Whether the reflection lock is currently active."""
@@ -352,9 +590,15 @@ class LoopGuard:
         """
         self._actions.clear()
         self._shell_args.clear()
+        self._key_results.clear()
+        self._repeat_counts.clear()
+        self._near_count = 0
+        self._last_edit_index = -1
         self._oscillation.clear()
+        self._oscillation_warned.clear()
         self._last_signature = None
         self._last_signature_count = 0
+        self._last_error_key = None
         self._interventions.clear()
         self._locked_tools.clear()
         self._reflection_required = False
@@ -384,6 +628,24 @@ def inject_intervention(messages: list, action: LoopAction) -> None:
     by OpenAI-compatible servers, so the referee speaks as the user.
     """
     messages.append({"role": "user", "content": action.message})
+
+
+def _command_part(arguments: str) -> str:
+    """The ``command`` field of run_shell arguments, or the raw arguments.
+
+    Near-duplicate detection compares the command texts, not the whole
+    JSON wrapper: surrounding paths/quotes would otherwise inflate or
+    deflate the similarity ratio (P8).
+    """
+    try:
+        parsed = json.loads(arguments)
+    except (json.JSONDecodeError, ValueError):
+        return arguments
+    if isinstance(parsed, dict):
+        command = parsed.get("command")
+        if isinstance(command, str):
+            return command
+    return arguments
 
 
 def hash_file(path: str) -> str | None:

@@ -294,7 +294,11 @@ def _run_tool_call(
         action = (
             loop_guard.check(name, arguments, state) if loop_guard is not None else None
         )
-        if action is not None:
+        # A soft warning (P5) does not block: the call runs and its result is
+        # recorded, so the offense is confirmed for the *next* repeat. Only a
+        # confirmed loop (repeat / error / oscillation / reflection) blocks.
+        blocking = action is not None and action.kind != "warning"
+        if blocking:
             output = ToolOutput(
                 content=(
                     f"Error: {name} was blocked by the harness because a loop "
@@ -314,6 +318,14 @@ def _run_tool_call(
                 # The raw tool output (without the step duration) is what
                 # the detectors compare; durations must not mask loops.
                 loop_guard.record_result(name, arguments, output.content, state)
+            if action is not None:
+                # A soft warning: surface it to the model, but the call ran.
+                output.content = (
+                    f"{output.content}\n\n{action.message}\n"
+                    f"(this call looked like a loop; if it is intentional, "
+                    f"continue, otherwise stop and try a completely different "
+                    f"approach, or ask the user for help)"
+                )
     duration = time.monotonic() - start
     output.content += f"\nStep duration: {duration:.1f}s"
 

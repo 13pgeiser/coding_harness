@@ -1603,7 +1603,11 @@ def make_guard_for_tests():
 
 
 def test_run_agent_blocks_identical_tool_call(tmp_path):
-    """The exact same tool call twice in a row is blocked, not executed."""
+    """A repeat that is already a confirmed offense is blocked, not executed.
+
+    The first identical repeat is only a soft warning (the call runs, P5);
+    the next one is blocked.
+    """
     f = tmp_path / "f.txt"
     f.write_text("content", encoding="utf-8")
     args = json.dumps({"path": str(f)})
@@ -1614,18 +1618,22 @@ def test_run_agent_blocks_identical_tool_call(tmp_path):
         [
             make_chunk(tool_calls=[make_fragment(0, "2", "read_file", args)]),
         ],
+        [
+            make_chunk(tool_calls=[make_fragment(0, "3", "read_file", args)]),
+        ],
         [make_chunk(content="done")],
     )
     messages = [{"role": "user", "content": "task"}]
     run_agent(client, "m", messages, loop_guard=make_guard_for_tests())
 
     tool_messages = tool_contents(messages)
-    assert len(tool_messages) == 2
+    assert len(tool_messages) == 3
     assert "content" in tool_messages[0]["content"]
-    # The second call was blocked by the harness, not executed.
+    # The second call ran (soft warning), the third was blocked.
+    assert "looked like a loop" in tool_messages[1]["content"]
     assert (
         "blocked by the harness because a loop was detected (repeat)"
-        in (tool_messages[1]["content"])
+        in (tool_messages[2]["content"])
     )
     # The intervention was injected into the conversation.
     interventions = [
@@ -1635,7 +1643,7 @@ def test_run_agent_blocks_identical_tool_call(tmp_path):
         and m.get("role") == "user"
         and "completely different approach" in str(m.get("content", ""))
     ]
-    assert len(interventions) == 1
+    assert len(interventions) >= 1
 
 
 def test_run_agent_prunes_context_on_loop(tmp_path):
@@ -1666,18 +1674,34 @@ def test_run_agent_prunes_context_on_loop(tmp_path):
 
 
 def test_run_agent_error_signature_intervention():
-    """Three identical failing commands trigger the error-loop intervention."""
+    """Retrying the same failing command past the error limit is blocked (P3).
+
+    The error loop only blocks a *retry* of the same failing action, not
+    every subsequent tool call: four different failing commands stay free,
+    but retrying one of them after the limit is an error loop.
+    """
     err = "Error executing run_shell: boom\nStep duration: 0.1s"
+    # Three *different* failing commands hit the error-signature limit
+    # without tripping the exact-repeat detector; the fourth call retries
+    # the first one, which is now an error loop (P3).
     calls = [
         make_chunk(
             tool_calls=[
-                make_fragment(
-                    0, f"e{i}", "run_shell", json.dumps({"command": f"false {i}"})
-                )
+                make_fragment(0, f"e{i}", "run_shell", json.dumps({"command": c}))
             ]
         )
-        for i in range(4)
+        for i, c in enumerate(["make check", "make build", "make test"])
     ]
+    for tag in ("retry", "retry2"):
+        calls.append(
+            make_chunk(
+                tool_calls=[
+                    make_fragment(
+                        0, tag, "run_shell", json.dumps({"command": "make check"})
+                    )
+                ]
+            )
+        )
     client = make_client(*[[c] for c in calls], [make_chunk(content="done")])
     messages = [{"role": "user", "content": "task"}]
     with mock.patch(
@@ -1691,7 +1715,7 @@ def test_run_agent_error_signature_intervention():
         for m in tool_contents(messages)
         if "loop was detected (error)" in m["content"]
     ]
-    assert len(blocked) == 1
+    assert len(blocked) >= 1
     assert any(
         m.get("role") == "user" and "different approach" in str(m.get("content", ""))
         for m in messages
@@ -1703,12 +1727,16 @@ def test_run_agent_locks_edit_tools_after_repeated_loops(tmp_path):
     f = tmp_path / "f.txt"
     f.write_text("aaa", encoding="utf-8")
     args = json.dumps({"path": str(f), "old_str": "a", "new_str": "b"})
+    # The first edit runs, the second is a soft warning (it still runs), the
+    # next three are blocked repeats (three interventions -> the reflection
+    # lock engages), and the following edits surface the lock as a
+    # "reflection" intervention.
     calls = [
         make_chunk(tool_calls=[make_fragment(0, f"e{i}", "edit_file", args)])
-        for i in range(5)
+        for i in range(7)
     ]
     # A plain text reply ends the reflection (it unlocks the edit tools),
-    # so a sixth step proves the tools are offered again.
+    # so a further step proves the tools are offered again.
     client = make_client(
         *[[c] for c in calls],
         [make_chunk(content="reflection")],
@@ -1820,7 +1848,19 @@ def test_run_tool_call_returns_loop_action(tmp_path):
     from coding_harness.main import _run_tool_call
 
     g = guard_module.LoopGuard()
-    g.record_result("read_file", "{}", "ok")
+    # The first call runs; the second identical repeat is only a soft warning
+    # (the call still runs and is recorded, confirming the offense); the
+    # third is blocked (P5).
+    _run_tool_call(
+        {"id": "a", "function": {"name": "read_file", "arguments": "{}"}},
+        [],
+        loop_guard=g,
+    )
+    _run_tool_call(
+        {"id": "b", "function": {"name": "read_file", "arguments": "{}"}},
+        [],
+        loop_guard=g,
+    )
     messages: list = []
     action = _run_tool_call(
         {"id": "x", "function": {"name": "read_file", "arguments": "{}"}},

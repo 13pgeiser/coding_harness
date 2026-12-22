@@ -144,11 +144,24 @@ make run ARGS="--base-url http://localhost:8080/v1"
   prompt, the initial goal and the most recent messages are never compacted.
   Every conversation message is logged to
   `.coding_harness_session.jsonl`, which backs the resumable sessions.
-- **Loop & repetition detection**: identical tool calls, near-duplicate
+- **Loop & repetition detection**: the guard is progress-aware — repetition
+  alone is never treated as a loop. Identical tool calls, near-duplicate
   long shell commands, state oscillations and repeated error signatures are
-  detected and blocked, with an intervention message injected into the
-  conversation; the file-modifying tools are temporarily disabled if the
-  model keeps looping.
+  only flagged when the model makes no observable progress (no file change,
+  no edit) between the calls, so legitimate run → fix → rerun cycles,
+  re-reading files after an external change and short command variations
+  are never blocked. The first offense of any kind is a soft warning (the
+  call still runs); only a confirmed repeat is blocked and pruned. The
+  file-modifying tools are temporarily disabled (and a text-only reflection
+  is required) if the model keeps looping. The tuning knobs can be
+  overridden via environment variables:
+
+  | Variable | Default | Meaning |
+  | --- | --- | --- |
+  | `CODING_HARNESS_ACTION_WINDOW` | `10` | How many recent actions are kept for exact-repeat detection. |
+  | `CODING_HARNESS_ERROR_REPEAT_LIMIT` | `3` | Consecutive failures with the same error signature before a retry of the failing action is blocked. |
+  | `CODING_HARNESS_NEAR_REPEAT_RATIO` | `0.85` | Similarity ratio (0–1) above which two long shell commands count as a near-duplicate. |
+  | `CODING_HARNESS_NEAR_REPEAT_MIN_LENGTH` | `200` | Minimum command length for the near-duplicate detector to apply. |
 - **Robustness**: agent steps are cancelled on `--step-timeout`, shell
   commands are killed on their process group, file writes are atomic,
   invalid tool-call arguments are fed back as errors, transient request

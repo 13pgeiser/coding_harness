@@ -119,9 +119,19 @@ def test_prune_context_non_string_content():
 
 # --- LoopGuard: identical action detection ------------------------------------
 
+# Shared by the progress-aware tests: a fake file-hash table.
+STATES: dict[str, str] = {}
+
 
 def make_guard(**kwargs):
     return LoopGuard(**kwargs)
+
+
+def warn_then_block(g, name, arguments):
+    """Return the (warning, block) pair of two identical repeats."""
+    first = g.check(name, arguments)
+    second = g.check(name, arguments)
+    return first, second
 
 
 def test_check_passes_for_fresh_call():
@@ -129,23 +139,63 @@ def test_check_passes_for_fresh_call():
     assert g.check("read_file", json.dumps({"path": "f.txt"})) is None
 
 
-def test_check_blocks_identical_repeat():
+def test_check_first_repeat_is_a_soft_warning():
     g = make_guard()
     args = json.dumps({"command": "make check"})
     assert g.check("run_shell", args) is None
     g.record_result("run_shell", args, "all good")
     action = g.check("run_shell", args)
     assert isinstance(action, LoopAction)
-    assert action.kind == "repeat"
+    assert action.kind == "warning"
     assert action.tool_name == "run_shell"
-    assert action.prune is True
-    assert "different approach" in action.message
+    assert action.prune is False
+    assert "looks like a loop" in action.message
+
+
+def test_check_blocks_identical_repeat_on_the_second_offense():
+    g = make_guard()
+    args = json.dumps({"command": "make check"})
+    assert g.check("run_shell", args) is None
+    g.record_result("run_shell", args, "all good")
+    # First offense: a soft warning, the call still runs (P5 + P6).
+    warning = g.check("run_shell", args)
+    assert warning.kind == "warning"
+    assert warning.prune is False
+    g.record_result("run_shell", args, "all good")
+    # Second offense: blocked, and stale tool outputs are pruned.
+    blocked = g.check("run_shell", args)
+    assert isinstance(blocked, LoopAction)
+    assert blocked.kind == "repeat"
+    assert blocked.tool_name == "run_shell"
+    assert blocked.prune is True
+    assert "different approach" in blocked.message
+
+
+def test_edit_rerun_after_a_file_change_is_free():
+    """The run -> fix -> rerun cycle must never trip the repeat detector."""
+    g = LoopGuard(file_hash=lambda path: STATES.get(path))
+    STATES.clear()
+    STATES["f.txt"] = "h1"
+    args = json.dumps({"command": "make check"})
+    g.record_result("run_shell", args, "all good")
+    # A repeat (inside the window) is only a soft warning.
+    assert g.check("run_shell", args).kind == "warning"
+    # The model fixes the file: the edit is observable progress.
+    edit_args = json.dumps({"path": "f.txt", "old_str": "a", "new_str": "b"})
+    assert g.check("edit_file", edit_args, {"f.txt": "h1"}) is None
+    STATES["f.txt"] = "h2"
+    g.record_result("edit_file", edit_args, "ok", {"f.txt": "h1"})
+    # Re-running the same command after the fix is completely free.
+    assert g.check("run_shell", args) is None
+    assert g.check("run_shell", args) is None
 
 
 def test_repeat_detection_is_canonical():
     """Same arguments with different JSON formatting are the same action."""
     g = make_guard()
     g.record_result("run_shell", '{"command": "ls"}', "ok")
+    assert g.check("run_shell", '{ "command" : "ls" }').kind == "warning"
+    g.record_result("run_shell", '{ "command" : "ls" }', "ok")
     assert g.check("run_shell", '{ "command" : "ls" }').kind == "repeat"
 
 
@@ -160,14 +210,58 @@ def test_repeat_detection_respects_window():
     # The window holds only b and c now; a has fallen out of it.
     assert g.check("run_shell", args_a) is None
     # b is still inside the window.
-    assert g.check("run_shell", args_b).kind == "repeat"
+    assert g.check("run_shell", args_b).kind == "warning"
+
+
+def test_read_only_calls_use_a_shorter_window():
+    """Re-reading a file after an external change must stay free."""
+    g = make_guard(window=10)
+    args = json.dumps({"path": "f.txt"})
+    # read_file gets READONLY_WINDOW (3), not the full window.
+    for _ in range(guard.READONLY_WINDOW - 1):
+        g.record_result("read_file", args, "ok")
+    assert g.check("read_file", args).kind == "warning"
+    g.record_result("run_shell", json.dumps({"command": "x"}), "ok")
+    g.record_result("run_shell", json.dumps({"command": "y"}), "ok")
+    # The read has fallen out of the shorter window: free again.
+    assert g.check("read_file", args) is None
 
 
 def test_repeat_detection_window_one_blocks_immediately():
     g = make_guard(window=1)
     args = "{}"
     g.record_result("read_file", args, "ok")
+    assert g.check("read_file", args).kind == "warning"
+    g.record_result("read_file", args, "ok")
     assert g.check("read_file", args).kind == "repeat"
+
+
+def test_repeat_with_progress_is_allowed():
+    """A repeat after the repo moved on is legitimate work, not a loop (P1)."""
+    # A fake hash that never matches the passed digests, so the edit is
+    # always seen as a real file change (observable progress).
+    g = make_guard(file_hash=lambda p: f"real-{p}")
+    args = json.dumps({"command": "make test"})
+    # First call establishes the baseline (and a check position).
+    g.check("run_shell", args)
+    g.record_result("run_shell", args, "ok")
+    # An edit that changes a file is observable progress, recorded after the
+    # baseline check.
+    g.check("edit_file", json.dumps({"path": "f.txt"}), {"f.txt": "v1"})
+    g.record_result("edit_file", json.dumps({"path": "f.txt"}), "ok", {"f.txt": "v2"})
+    # The same command again: the file change cleared the offense counters,
+    # so it is treated as a fresh call, not a blocked loop (P1).
+    assert g.check("run_shell", args) is None
+
+
+def test_repeat_without_progress_is_flagged():
+    """A repeat with no observable progress is a loop (the offense path)."""
+    g = make_guard()
+    args = json.dumps({"command": "make test"})
+    g.record_result("run_shell", args, "ok")
+    # No file change and no edit in between: _progressed() is False, so the
+    # repeat is flagged (first offense -> warning).
+    assert g.check("run_shell", args).kind == "warning"
 
 
 def test_check_ignores_calls_without_name():
@@ -197,19 +291,28 @@ def near_repeat_args(const: str) -> str:
 
 def test_near_repeat_blocked_for_long_similar_commands():
     """The transcript pattern: the same long debug script re-run with only the
-    constant tweaked must be blocked even though the arguments differ."""
+    constant tweaked must be blocked even though the arguments differ.
+
+    The first offense is a soft warning; the second is blocked (P5)."""
     g = make_guard()
     args_a = near_repeat_args("0x2E")
     args_b = near_repeat_args("0x2F")
     assert len(args_a) >= guard.NEAR_REPEAT_MIN_LENGTH
     assert g.check("run_shell", args_a) is None
     g.record_result("run_shell", args_a, "ok")
-    action = g.check("run_shell", args_b)
-    assert action is not None
-    assert action.kind == "repeat"
-    assert action.tool_name == "run_shell"
-    assert action.prune is True
-    assert "different approach" in action.message
+    # First offense: a soft warning, the call still runs (P5 + P6).
+    warning = g.check("run_shell", args_b)
+    assert warning is not None
+    assert warning.kind == "warning"
+    assert warning.prune is False
+    g.record_result("run_shell", args_b, "ok")
+    # Second offense: blocked, and stale tool outputs are pruned.
+    blocked = g.check("run_shell", args_b)
+    assert blocked is not None
+    assert blocked.kind == "repeat"
+    assert blocked.tool_name == "run_shell"
+    assert blocked.prune is True
+    assert "different approach" in blocked.message
 
 
 def test_near_repeat_ignores_short_commands():
@@ -259,7 +362,38 @@ def test_near_repeat_not_triggered_by_identical_exact_repeat():
     g = make_guard()
     args = near_repeat_args("0x2E")
     g.record_result("run_shell", args, "ok")
-    assert g.check("run_shell", args).kind == "repeat"
+    assert g.check("run_shell", args).kind == "warning"
+
+
+def test_near_repeat_compares_the_command_part_only():
+    """The JSON wrapper (paths, quoting) must not skew the ratio (P8)."""
+    command = "cd /p && " + "python3 - <<'EOF'\nprint('x')\nEOF\n" + "z" * 220
+    body_a = json.dumps({"command": command, "timeout": 10})
+    # Same command, only an extra (different) JSON field: near-duplicate.
+    body_b = json.dumps({"command": command, "timeout": 999})
+    assert len(command) >= guard.NEAR_REPEAT_MIN_LENGTH
+    g = make_guard()
+    g.record_result("run_shell", body_a, "ok")
+    assert g.check("run_shell", body_b).kind == "warning"
+
+
+def test_near_repeat_cleared_by_a_file_change():
+    """A real fix between two near-identical commands makes the rerun free."""
+    STATES.clear()
+    STATES["f.txt"] = "h1"
+    g = LoopGuard(file_hash=lambda path: STATES.get(path))
+    args_a = near_repeat_args("0x2E")
+    g.record_result("run_shell", args_a, "ok")
+    assert g.check("run_shell", near_repeat_args("0x2F")).kind == "warning"
+    # The fix: edit the file, so its hash really changes (the snapshot passed
+    # to record_result is the pre-call state; the guard hashes the file now).
+    edit_args = json.dumps({"path": "f.txt", "old_str": "a", "new_str": "b"})
+    STATES["f.txt"] = "h2"
+    g.record_result("edit_file", edit_args, "ok", {"f.txt": "h1"})
+    # The file really changed (a fix): the shell window is cleared and the
+    # near-identical rerun after the fix is completely free.
+    assert g.check("run_shell", near_repeat_args("0x2F")) is None
+    assert g.check("run_shell", near_repeat_args("0x2F")) is None
 
 
 def test_near_repeat_cleared_by_reset():
@@ -278,7 +412,8 @@ def osc_guard():
     return LoopGuard(file_hash=lambda path: f"hash-{path}")
 
 
-def test_oscillation_detected_on_three_states():
+def test_oscillation_warns_then_blocks():
+    """The first non-trivial cycle is a soft warning, the second is blocked."""
     g = osc_guard()
     state_a = {"f.txt": "h1"}
     state_b = {"f.txt": "h2"}
@@ -288,27 +423,60 @@ def test_oscillation_detected_on_three_states():
     # Step 2: edit with the file in state h2 (still no cycle: one state seen).
     assert g.check("edit_file", json.dumps({"n": 2}), state_b) is None
     g.record_result("edit_file", json.dumps({"n": 2}), "ok", state_b)
-    # Step 3: the file is back in state h1: it flipped h1 <-> h2.
+    # A read-only action in between: the model is doing other work, so the
+    # next flip is a real cycle, not a plain undo.
+    assert g.check("read_file", json.dumps({"path": "f.txt"}), state_b) is None
+    g.record_result("read_file", json.dumps({"path": "f.txt"}), "", state_b)
+    # Step 3: the file is back in state h1: it flipped h1 <-> h2. Other
+    # actions happened in between, so this is a (soft) warning.
     action = g.check("edit_file", json.dumps({"n": 3}), state_a)
     assert action is not None
     assert action.kind == "oscillation"
     assert "f.txt" in action.message
+    assert "looks like" in action.message
+    assert action.prune is False
+    # Step 4: the edit runs and the file goes back to h2 (a is remembered).
+    g.record_result("edit_file", json.dumps({"n": 4}), "ok", state_a)
+    # Step 5: the file returns to h1 again: the second cycle is blocked.
+    action = g.check("edit_file", json.dumps({"n": 5}), state_a)
+    assert action is not None
+    assert action.kind == "oscillation"
+    assert "keeps changing" in action.message
     assert action.prune is True
+
+
+def test_oscillation_ignores_a_plain_undo():
+    """An immediate rewrite back (no other action in between) is legitimate."""
+    g = osc_guard()
+    a = {"f.txt": "h1"}
+    b = {"f.txt": "h2"}
+    g.record_result("edit_file", json.dumps({"n": 1}), "ok", a)
+    g.record_result("edit_file", json.dumps({"n": 2}), "ok", b)
+    # Immediately rewriting back to h1: a plain undo, not a loop.
+    assert g.check("edit_file", json.dumps({"n": 3}), a) is None
+    g.record_result("edit_file", json.dumps({"n": 4}), "ok", a)
+    # ... even when it happens twice.
+    assert g.check("edit_file", json.dumps({"n": 5}), b) is None
+    g.record_result("edit_file", json.dumps({"n": 6}), "ok", b)
+    assert g.check("edit_file", json.dumps({"n": 7}), a) is None
 
 
 def test_oscillation_stops_after_flagging():
     g = osc_guard()
     a = {"f.txt": "h1"}
     b = {"f.txt": "h2"}
-    calls = iter(json.dumps({"n": i}) for i in range(10))
-    for _ in range(2):
-        g.check("edit_file", next(calls), a)
-        g.record_result("edit_file", "", "ok", a)
-        assert g.check("edit_file", next(calls), b) is None
-        g.record_result("edit_file", "", "ok", b)
-    # One cycle flagged, memory cleared: the next flip is not flagged again.
+    calls = iter(json.dumps({"n": i}) for i in range(20))
+    # One warn+block cycle (see test_oscillation_warns_then_blocks): a
+    # read-only action in between makes the flip a real cycle, not an undo.
+    for state in (a, b):
+        g.record_result("edit_file", next(calls), "ok", state)
+    g.record_result("read_file", next(calls), "", b)
     assert g.check("edit_file", next(calls), a).kind == "oscillation"
-    g.record_result("edit_file", "", "ok", a)
+    g.record_result("edit_file", next(calls), "ok", a)
+    assert g.check("edit_file", next(calls), a).kind == "oscillation"
+    # The second block clears the memory: the next flip is not flagged.
+    assert g.check("edit_file", next(calls), b) is None
+    g.record_result("edit_file", next(calls), "ok", b)
     assert g.check("edit_file", next(calls), b) is None
 
 
@@ -359,7 +527,9 @@ def test_hash_file_missing_returns_none(tmp_path):
 # --- LoopGuard: error signature tracking --------------------------------------
 
 
-def test_error_loop_flagged_after_three_identical_errors():
+def test_error_loop_blocks_only_the_failing_action():
+    """After the error limit only a retry of the same failing call is
+    blocked; unrelated tool calls stay available (P3)."""
     g = make_guard(error_repeat_limit=3)
     err = "Error executing run_shell: boom\nStep duration: 0.2s"
     args = json.dumps({"command": "make check"})
@@ -369,7 +539,16 @@ def test_error_loop_flagged_after_three_identical_errors():
     g.record_result("run_shell", json.dumps({"command": "make check 2"}), err)
     assert g.check("run_shell", json.dumps({"command": "make check 3"})) is None
     g.record_result("run_shell", json.dumps({"command": "make check 3"}), err)
-    action = g.check("run_shell", json.dumps({"command": "make check 4"}))
+    # The error limit is hit: unrelated calls and read-only tools pass.
+    assert g.check("run_shell", json.dumps({"command": "make check 4"})) is None
+    assert g.check("read_file", json.dumps({"path": "f.txt"})) is None
+    # A retry of the same failing action warns first (P5) ...
+    action = g.check("run_shell", args)
+    assert action is not None
+    assert action.kind == "warning"
+    g.record_result("run_shell", args, err)
+    # ... and is blocked on the retry after that.
+    action = g.check("run_shell", args)
     assert action is not None
     assert action.kind == "error"
     assert "different approach" in action.message
@@ -395,15 +574,23 @@ def test_error_counter_needs_identical_signatures():
 
 
 def test_error_signature_normalization_triggers_loop():
-    """The same compiler error with different durations counts as a loop."""
+    """The same compiler error with different durations counts as a loop.
+
+    The blocked call is a retry of the *last* failing action (P3)."""
     g = make_guard(error_repeat_limit=3)
     err1 = "Error executing run_shell: x.c:1: error: foo\nExit code: 1\nStep duration: 0.3s"
     err2 = "Error executing run_shell: x.c:1: error: foo\nExit code: 1\nStep duration: 9.9s"
+    last_args = None
     for i in range(4):
         args = json.dumps({"command": f"make check {i}"})
         err = err1 if i < 3 else err2
         g.record_result("run_shell", args, err)
-    assert g.check("run_shell", json.dumps({"command": "next"})).kind == "error"
+        last_args = args
+    # The error limit is hit: the first retry of the failing action warns
+    # (P5), the retry after that is blocked (P3).
+    assert g.check("run_shell", last_args).kind == "warning"
+    g.record_result("run_shell", last_args, err2)
+    assert g.check("run_shell", last_args).kind == "error"
 
 
 def test_record_result_ignores_empty_name():
@@ -418,18 +605,19 @@ def test_record_result_ignores_empty_name():
 def test_edit_tools_disabled_after_repeated_edit_loops():
     g = make_guard()
     args = json.dumps({"path": "f.txt", "old_str": "a", "new_str": "b"})
-    # The first identical edit runs; the next two are blocked as repeats and
-    # each counts as an intervention (as the agent loop does).
+    err = "Error executing edit_file: nope"
+    # The first identical edit runs and fails; the next repeat is a warning
+    # (the call runs anyway), the one after is blocked.
     assert g.check("edit_file", args) is None
-    g.record_result("edit_file", args, "Error executing edit_file: nope")
+    g.record_result("edit_file", args, err)
+    action = g.check("edit_file", args)
+    assert action is not None and action.kind == "warning"
+    g.note_intervention(action)
+    g.record_result("edit_file", args, err)
     for _ in range(3):
         action = g.check("edit_file", args)
         assert action is not None and action.kind == "repeat"
         g.note_intervention(action)
-    # The last repeat was blocked, so nothing is recorded any more: only the
-    # repeat detector ran and the interventions came from the agent loop.
-    g.record_result("edit_file", args, "Error executing edit_file: nope")
-    # After three edit interventions the editing tools are locked.
     assert g.tools_disabled()
     assert g.reflection_required()
     action = g.check("edit_file", json.dumps({"path": "other", "old_str": "z"}))
@@ -438,6 +626,24 @@ def test_edit_tools_disabled_after_repeated_edit_loops():
     assert g.check("read_file", json.dumps({"path": "g.txt"})) is None
     assert g.check("run_shell", json.dumps({"command": "ls"})) is None
     assert not guard.EDIT_TOOLS.isdisjoint(g.tools_set())
+
+
+def test_successful_different_result_decays_interventions():
+    """Interventions without intervening success lock the edit tools; a
+    successful, different result decays the count instead (P4)."""
+    g = make_guard()
+    for i in range(3):
+        g.note_intervention(LoopAction("repeat", "m", tool_name="edit_file"))
+    assert g.tools_disabled()
+    g.clear_reflection()
+    # Three interventions on edit_file, no success in between: locked again
+    # as soon as the next one is recorded ... but a success decays first.
+    g._interventions["edit_file"] = 2
+    g.record_result("edit_file", json.dumps({"p": "ok"}), "Successfully edited")
+    assert g._interventions["edit_file"] == 1
+    g.note_intervention(LoopAction("repeat", "m", tool_name="edit_file"))
+    assert g._interventions["edit_file"] == 2
+    assert not g.tools_disabled()
 
 
 def test_reflection_lock_blocks_every_edit_tool():
@@ -524,5 +730,46 @@ def test_loop_tools_note_mentions_disabled_tools():
 
 def test_default_constants_sane():
     assert guard.ACTION_WINDOW >= 2
+    assert guard.READONLY_WINDOW >= 1
     assert guard.ERROR_REPEAT_LIMIT >= 2
     assert "write_file" in guard.EDIT_TOOLS
+
+
+def test_tuning_knobs_from_the_environment(monkeypatch):
+    """The aggressiveness knobs are tunable via environment variables."""
+    monkeypatch.setenv("CODING_HARNESS_ACTION_WINDOW", "7")
+    monkeypatch.setenv("CODING_HARNESS_ERROR_REPEAT_LIMIT", "5")
+    monkeypatch.setenv("CODING_HARNESS_NEAR_REPEAT_RATIO", "0.99")
+    monkeypatch.setenv("CODING_HARNESS_NEAR_REPEAT_MIN_LENGTH", "42")
+    import importlib
+
+    import coding_harness.guard as guard_module
+
+    reloaded = importlib.reload(guard_module)
+    try:
+        assert reloaded.ACTION_WINDOW == 7
+        assert reloaded.ERROR_REPEAT_LIMIT == 5
+        assert reloaded.NEAR_REPEAT_RATIO == 0.99
+        assert reloaded.NEAR_REPEAT_MIN_LENGTH == 42
+    finally:
+        monkeypatch.delenv("CODING_HARNESS_ACTION_WINDOW")
+        monkeypatch.delenv("CODING_HARNESS_ERROR_REPEAT_LIMIT")
+        monkeypatch.delenv("CODING_HARNESS_NEAR_REPEAT_RATIO")
+        monkeypatch.delenv("CODING_HARNESS_NEAR_REPEAT_MIN_LENGTH")
+        importlib.reload(reloaded)
+
+
+def test_env_helpers_fall_back_on_bad_values(monkeypatch):
+    monkeypatch.setenv("X_INT", "not-a-number")
+    monkeypatch.setenv("X_FLOAT", "also-bad")
+    assert guard._env_int("X_INT", 4) == 4
+    assert guard._env_int("X_MISSING", 9) == 9
+    assert guard._env_float("X_FLOAT", 0.5) == 0.5
+    assert guard._env_float("X_MISSING", 0.25) == 0.25
+
+
+def test_command_part_falls_back_to_raw_arguments():
+    assert guard._command_part('{"command": "ls"}') == "ls"
+    assert guard._command_part("{not json") == "{not json"
+    assert guard._command_part('{"timeout": 5}') == '{"timeout": 5}'
+    assert guard._command_part('"ls"') == '"ls"'
