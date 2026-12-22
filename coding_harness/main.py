@@ -239,6 +239,8 @@ def _run_tool_call(
     session_log: SessionLog | None = None,
     interrupt: InterruptRequest | None = None,
     on_interrupt=None,
+    interactive: bool = False,
+    listener_disarm=lambda: None,
 ) -> guard_module.LoopAction | None:
     """Execute one assistant tool call and feed the result back into messages.
 
@@ -250,22 +252,45 @@ def _run_tool_call(
     pending interrupt from an earlier tool call of the same step stops
     the step at the next safe point instead of starting another tool.
 
+    ``interactive`` marks a session that can talk to the user (no
+    ``--exit`` and a tty stdin): only then is the interactive-only
+    question tool accepted at runtime. ``listener_disarm`` (a callable)
+    restores the terminal's cooked mode around the question prompt, so
+    the typed answer is echoed.
+
+    ``deadline`` (the ``time.monotonic()`` value at which the step is
+    cancelled) keeps running in the background while a question waits
+    for the answer - the question tool runs without a spinner (it would
+    fight the echoed typing), so the deadline is handed to the tool: it
+    closes the blocking prompt with a ``KeyboardInterrupt`` when the
+    deadline passes and the question ends like an empty one.
+
     ``loop_guard`` (the referee) checks the call for loops *before*
     execution: when a loop is detected, the call is blocked and the tool
     message carries the intervention instead of the tool result. The
     detected LoopAction is returned (None when the tool ran normally).
     """
     if interrupt is not None and interrupt.pending:
-        # An interrupt was queued during an earlier tool of this step:
-        # the step stops here (before starting the next tool), so the
-        # queued follow-up can continue the conversation.
-        ui.CONSOLE.print(
-            "[yellow]Interrupt queued: the step stops here; the queued "
-            "message continues the conversation.[/yellow]"
-        )
-        if on_interrupt is not None:
-            on_interrupt()
-        return None
+        name = tool_call["function"]["name"]
+        if name == tools_module.QUESTION_TOOL and interactive:
+            # The model asked the user a question: a queued interrupt
+            # press does not stop the step here - the user is answering
+            # the question right now. The press is consumed and the
+            # listener disarmed around the prompt (the typed answer must
+            # be echoed); the run continues with the answer.
+            interrupt.take()
+            listener_disarm()
+        else:
+            # An interrupt was queued during an earlier tool of this
+            # step: the step stops here (before starting the next tool),
+            # so the queued follow-up can continue the conversation.
+            ui.CONSOLE.print(
+                "[yellow]Interrupt queued: the step stops here; the "
+                "queued message continues the conversation.[/yellow]"
+            )
+            if on_interrupt is not None:
+                on_interrupt()
+            return None
     name = tool_call["function"]["name"]
     arguments = tool_call["function"]["arguments"]
     ui.CONSOLE.print(f"{name}({arguments})", markup=False)
@@ -309,11 +334,39 @@ def _run_tool_call(
                 ),
             )
         else:
-            with ui.ElapsedSpinner(f"Waiting for {name}"):
-                try:
-                    output = tools_module.execute_tool(name, func_args)
-                except Exception as e:  # noqa: BLE001 - e.g. a tool-internal timeout
-                    output = ToolOutput(content=f"Error executing {name}: {e!s}")
+            if name == tools_module.QUESTION_TOOL and not interactive:
+                # Defense in depth: the question tool is not advertised for
+                # non-interactive sessions (--exit or no tty), but a model
+                # can still emit a call for it - refuse it instead of
+                # deadlocking the run on an answer that never comes.
+                output = ToolOutput(
+                    content=(
+                        "Error: the question tool is not available in this "
+                        "session (it is non-interactive: --exit or no "
+                        "terminal). Finish the task with the remaining "
+                        "tools and state any open questions in your reply."
+                    )
+                )
+            elif name == tools_module.QUESTION_TOOL:
+                # The question tool waits for the user: no spinner here
+                # (its Live view would repaint over the echoed typing, so
+                # the answer appeared character by character, one line
+                # only after Enter). The step deadline still runs in the
+                # background: the tool closes the blocking prompt with a
+                # KeyboardInterrupt when it passes (the question ends
+                # like an empty one).
+                output = tools_module.execute_tool(
+                    name,
+                    func_args,
+                    on_interrupt=listener_disarm,
+                    deadline=deadline,
+                )
+            else:
+                with ui.ElapsedSpinner(f"Waiting for {name}"):
+                    try:
+                        output = tools_module.execute_tool(name, func_args)
+                    except Exception as e:  # noqa: BLE001 - e.g. a tool-internal timeout
+                        output = ToolOutput(content=f"Error executing {name}: {e!s}")
             if loop_guard is not None:
                 # The raw tool output (without the step duration) is what
                 # the detectors compare; durations must not mask loops.
@@ -408,6 +461,8 @@ def run_agent(
     loop_guard: guard_module.LoopGuard | None = None,
     compactor: Compactor | None = None,
     interrupt: InterruptRequest | None = None,
+    interactive: bool | None = None,
+    listener_disarm=lambda: None,
 ) -> None:
     """Run the agent until the model stops calling tools.
 
@@ -432,6 +487,13 @@ def run_agent(
     press queued during the step is asked for its follow-up context at
     the next safe point (via ``interrupt.ask_context``), so the prompt
     never races against the live streaming output.
+
+    ``interactive`` marks a session that can talk to the user (no
+    ``--exit`` and a tty stdin); ``None`` detects the tty itself. Only an
+    interactive session has the question tool advertised (and accepts it
+    at runtime). ``listener_disarm`` (a callable) is invoked before the
+    question tool reads its answer, so the caller can restore the
+    terminal's cooked mode (echoed input) around the prompt.
     """
     step = 0
     context_tokens: int | None = None
@@ -440,8 +502,10 @@ def run_agent(
         # a default one (no session log).
         compactor = Compactor(client, model, max_context)
     # The interactive-only question tool is advertised only when the
-    # session can interact with the user (tty stdin - not --exit).
-    tools_list = advertised_tools(tools_module.interactive_available())
+    # session can interact with the user (not --exit, tty stdin).
+    if interactive is None:
+        interactive = tools_module.interactive_available()
+    tools_list = advertised_tools(interactive)
     if loop_guard is not None and loop_guard.reflection_required():
         # The reflection lock engaged: the model must reply with text only.
         tools_list = guard_tools_parameter(tools, loop_guard)
@@ -558,6 +622,8 @@ def run_agent(
                     compactor.session_log if compactor else None,
                     interrupt,
                     on_interrupt=lambda: _ask_pending_context(interrupt),
+                    interactive=interactive,
+                    listener_disarm=listener_disarm,
                 )
                 if action is not None:
                     actions.append(action)
@@ -1000,6 +1066,8 @@ def main() -> None:
             loop_guard,
             compactor,
             interrupt=interrupt,
+            interactive=interactive,
+            listener_disarm=listener.disarm,
         )
     finally:
         listener.disarm()
@@ -1023,6 +1091,8 @@ def main() -> None:
                 loop_guard=loop_guard,
                 compactor=compactor,
                 interrupt=interrupt,
+                interactive=interactive,
+                listener_disarm=listener.disarm,
             )
         finally:
             listener.disarm()

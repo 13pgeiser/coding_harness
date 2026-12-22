@@ -101,9 +101,13 @@ The following slash commands are understood at the prompt:
   continues immediately (at the interruption prompt too).
 
 The model can also **ask you questions** with its `question` tool: your
-answer is fed back to the model verbatim. The tool is offered only when
-the session is interactive (a terminal with `--exit` not given); in
-`--exit` or piped-stdin runs it is not advertised.
+answer is fed back to the model verbatim, and you see what you type as
+you type it (no spinner around the prompt - it would fight the echoed
+typing; the step timeout still runs in the background and closes the
+prompt if you never answer). The tool is offered only when the session
+is interactive (a terminal with `--exit` not given); in `--exit` or
+piped-stdin runs it is not advertised — and a `question` call emitted
+anyway is refused with an error instead of blocking the run.
 
 Ctrl-D / Ctrl-C also exit.
 

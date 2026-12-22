@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import time
 from unittest import mock
 
 import pytest
@@ -690,6 +691,275 @@ def test_tool_question_missing_answer(monkeypatch):
 def test_tool_question_requires_question():
     with pytest.raises(ValueError, match="missing required argument 'question'"):
         tools_module._tool_question({})
+
+
+def test_tool_question_on_interrupt_before_input(monkeypatch):
+    """The interrupt hook fires before every input() attempt."""
+    _answer_iter(monkeypatch, ["a", "b", ""])
+    calls: list = []
+    tools_module._tool_question(
+        {"question": "Which branch?"}, on_interrupt=lambda: calls.append("tick")
+    )
+    # Once per input() attempt: "a", "b" and the terminating empty line.
+    assert calls == ["tick", "tick", "tick"]
+
+
+def test_tool_question_deadline_closes_blocking_prompt(monkeypatch):
+    """The deadline closes a blocking prompt like a Ctrl-C (SIGALRM)."""
+    import time
+
+    reads: list = []
+
+    def fake_input(prompt):
+        reads.append(prompt)
+        # The read blocks past the deadline: the SIGALRM handler must
+        # interrupt it (EINTR) and raise KeyboardInterrupt.
+        time.sleep(2.0)
+        return "should not be reached"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    t0 = time.monotonic()
+    out = tools_module._tool_question(
+        {"question": "Which branch?"}, deadline=time.monotonic() + 0.2
+    )
+    elapsed = time.monotonic() - t0
+    assert out.content == "(the user did not answer)"
+    assert len(reads) == 1  # the read started, then was closed by the alarm
+    assert elapsed < 1.5  # cancelled well before the 2s read could finish
+
+
+def test_tool_question_deadline_in_past(monkeypatch):
+    """An already-passed deadline closes the prompt without reading it."""
+    reads: list = []
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": reads.append(prompt) or "should not be reached",
+    )
+    out = tools_module._tool_question(
+        {"question": "Which branch?"}, deadline=time.monotonic() - 1
+    )
+    assert out.content == "(the user did not answer)"
+    assert reads == []
+
+
+def test_tool_question_deadline_watchdog_fallback(monkeypatch):
+    """Without SIGALRM (non-main thread) a watchdog injects the cancel."""
+    import threading
+    import time
+
+    reads: list = []
+
+    def fake_input(prompt):
+        reads.append(prompt)
+        # The real injection cannot break this fake read (it is not a
+        # C-level input()); the watchdog's attempt is recorded instead.
+        time.sleep(1.0)
+        return "should not be reached"
+
+    injected: list = []
+
+    def fake_inject(thread_id):
+        injected.append(thread_id)
+        return True
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr(tools_module, "_inject_keyboard_interrupt", fake_inject)
+    # Force the fallback path: the signal setup fails (as off the main
+    # thread it would).
+    monkeypatch.setattr(
+        tools_module.signal, "signal", mock.Mock(side_effect=ValueError("main thread"))
+    )
+    result: list = []
+    worker_idents: list = []
+
+    def run():
+        worker_idents.append(threading.get_ident())
+        result.append(
+            tools_module._tool_question(
+                {"question": "Which branch?"}, deadline=time.monotonic() + 0.2
+            )
+        )
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+    # The fake read finished on its own; the watchdog still fired for it.
+    assert len(reads) == 1
+    assert injected == worker_idents  # the reading thread was the target
+    assert result[0].content == "should not be reached"
+
+
+def test_inject_keyboard_interrupt(monkeypatch):
+    """The ctypes injection reports success, unknown threads and errors."""
+    import ctypes
+
+    calls: list = []
+    results = iter([1, 0, 2, 1])
+    undone: list = []
+
+    def fake_set_async_exc(thread_id, exc):
+        calls.append((thread_id, exc))
+        if exc is None:
+            undone.append(thread_id.value)
+        return next(results)
+
+    monkeypatch.setattr(
+        ctypes.pythonapi, "PyThreadState_SetAsyncExc", fake_set_async_exc
+    )
+    # One thread state set: injected.
+    assert tools_module._inject_keyboard_interrupt(123) is True
+    assert calls[-1][1].value is KeyboardInterrupt
+    # Unknown thread: nothing injected.
+    assert tools_module._inject_keyboard_interrupt(456) is False
+    # More than one set (should not happen): the partial set is undone.
+    assert tools_module._inject_keyboard_interrupt(789) is True
+    assert undone == [789]
+    assert calls[-1][1] is None
+    # A broken API: the injection fails softly.
+    monkeypatch.setattr(
+        ctypes.pythonapi,
+        "PyThreadState_SetAsyncExc",
+        mock.Mock(side_effect=OSError("nope")),
+    )
+    assert tools_module._inject_keyboard_interrupt(1) is False
+
+
+def test_execute_tool_non_input_tool_with_hooks(monkeypatch):
+    """A hook for a non-input tool is ignored (the handler runs plainly)."""
+    calls: list = []
+
+    def fake_func(args):
+        calls.append(args)
+        return ToolOutput(content="ok")
+
+    monkeypatch.setitem(tools_module._TOOL_FUNCTIONS, "run_shell", fake_func)
+    out = execute_tool(
+        "run_shell",
+        {"command": "ls"},
+        on_interrupt=lambda: None,
+        deadline=time.monotonic() + 30,
+    )
+    assert out.content == "ok"
+    assert calls == [{"command": "ls"}]
+
+
+def test_tool_question_deadline_fired_watchdog_join(monkeypatch):
+    """The fallback join waits for the watchdog once it fired."""
+    import threading
+    import time
+
+    joined: list = []
+    real_thread = threading.Thread
+
+    class SpyThread(real_thread):
+        def join(self, timeout=None):
+            joined.append(timeout)
+            return super().join(timeout=timeout)
+
+    fired = threading.Event()
+
+    def fake_input(prompt):
+        # The read blocks until the watchdog fired, then ends.
+        while not fired.is_set():
+            time.sleep(0.02)
+        return "late"
+
+    real_inject = tools_module._inject_keyboard_interrupt
+
+    def fake_inject(thread_id):
+        fired.set()
+        return real_inject(thread_id)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr(tools_module, "_inject_keyboard_interrupt", fake_inject)
+    monkeypatch.setattr(threading, "Thread", SpyThread)
+    monkeypatch.setattr(
+        tools_module.signal, "signal", mock.Mock(side_effect=ValueError("main thread"))
+    )
+    out = tools_module._tool_question(
+        {"question": "Which branch?"}, deadline=time.monotonic() + 0.2
+    )
+    # The KI fired mid-read (like the real injection does), so the
+    # question ends like an empty one - but the fired branch of the
+    # finally ran: the join waited for the watchdog.
+    assert out.content == "(the user did not answer)"
+    assert 1.0 in joined
+
+
+def test_tool_question_deadline_interrupted_read(monkeypatch):
+    """A read interrupted mid-way (Ctrl-C) ends the question."""
+    lines = ["first", KeyboardInterrupt(), ""]
+
+    def fake_input(prompt=""):
+        line = lines.pop(0)
+        if isinstance(line, BaseException):
+            raise line
+        return line
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    out = tools_module._tool_question({"question": "Which branch?"})
+    # The first line is kept, the interrupt ends the answer.
+    assert out.content == "first"
+
+
+def test_tool_question_deadline_watchdog_cancelled_join(monkeypatch):
+    """The fallback join does not wait when the read ended early."""
+    import threading
+    import time
+
+    joined: list = []
+    real_thread = threading.Thread
+
+    class SpyThread(real_thread):
+        def join(self, timeout=None):
+            joined.append(timeout)
+            return super().join(timeout=timeout)
+
+    lines = iter(["done", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+    monkeypatch.setattr(threading, "Thread", SpyThread)
+    monkeypatch.setattr(
+        tools_module.signal, "signal", mock.Mock(side_effect=ValueError("main thread"))
+    )
+    out = tools_module._tool_question(
+        {"question": "Which branch?"}, deadline=time.monotonic() + 30
+    )
+    assert out.content == "done"
+    # The read ended long before the deadline: no injection, no wait.
+    assert 0 in joined
+    assert 1.0 not in joined
+
+
+def test_execute_tool_question_with_interrupt_only(monkeypatch):
+    """The interrupt hook alone also reaches the question tool."""
+    _answer_iter(monkeypatch, ["master", ""])
+    calls: list = []
+    out = execute_tool(
+        "question",
+        {"question": "Which branch?"},
+        on_interrupt=lambda: calls.append("i"),
+    )
+    assert out.content == "master"
+    assert calls == ["i", "i"]
+
+
+def test_execute_tool_question_hooks(monkeypatch):
+    """execute_tool passes the hooks to the question tool only."""
+    _answer_iter(monkeypatch, ["master", ""])
+    calls: list = []
+    out = execute_tool(
+        "question",
+        {"question": "Which branch?"},
+        on_interrupt=lambda: calls.append("i"),
+        deadline=time.monotonic() + 30,
+    )
+    assert out.content == "master"
+    assert calls == ["i", "i"]  # once per input() attempt
+    # A non-interactive tool runs without the hooks (they are never passed).
+    out = execute_tool("read_file", {"path": __file__})
+    assert out.content
+    assert calls == ["i", "i"]
 
 
 def test_execute_tool_question(monkeypatch):

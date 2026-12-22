@@ -250,10 +250,20 @@ The agent (see `coding_harness/tools.py`) can use these tools:
 - `question`: Ask the user a question and wait for the answer. It is
   **interactive-only**: the advertised list (`advertised_tools`) drops it
   when the session cannot interact with the user (`--exit` or stdin is
-  not a tty), so a non-interactive run can never deadlock on an answer.
-  The answer is read as multi-line free text (an empty line ends it) and
-  fed back to the model verbatim; no answer becomes
-  "(the user did not answer)".
+  not a tty), and a `question` call emitted anyway in a non-interactive
+  session is refused with an error instead of blocking the run. The
+  answer is read as multi-line free text (an empty line ends it) and fed
+  back to the model verbatim; no answer becomes
+  "(the user did not answer)". There is **no spinner** around the
+  question prompt (its Live view would fight the echoed typing), so the
+  terminal echoes the answer character by character; the interrupt
+  listener is disarmed around the prompt (cooked mode), and a queued
+  interrupt press does not stop the step: the user is answering the
+  model's question right now. The step timeout still runs in the
+  background: a SIGALRM timer (a watchdog-thread injection where no
+  signal is available) closes the blocking prompt with a
+  `KeyboardInterrupt` when it passes, so the question ends like an empty
+  one instead of waiting forever.
 
 ## AGENTS.md refresh command
 

@@ -274,6 +274,7 @@ class LiveUpdate:
             self._live.update(renderable)
 
     def stop(self) -> None:
+        """End the live view, leaving the last renderable on the screen."""
         if self._live is not None:
             self._live.stop()
             self._live = None

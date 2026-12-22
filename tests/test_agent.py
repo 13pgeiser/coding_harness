@@ -598,6 +598,213 @@ def test_run_tool_call_fires_on_interrupt_callback():
     assert request.pending
 
 
+def test_run_tool_call_refuses_question_when_non_interactive(capsys):
+    """A question call in a non-interactive session is refused, not executed.
+
+    Defense in depth: the question tool is not advertised without --exit
+    and a tty, but a model can still emit a call for it - the harness
+    answers with an error instead of blocking on an input that never comes.
+    """
+    from coding_harness.main import _run_tool_call
+
+    messages: list = []
+    tool_call = {
+        "id": "q1",
+        "function": {"name": "question", "arguments": '{"question": "Which?"}'},
+    }
+    with (
+        mock.patch("coding_harness.tools.execute_tool") as exec_tool,
+        mock.patch.object(ui.CONSOLE, "print"),
+    ):
+        _run_tool_call(tool_call, messages, interactive=False)
+    exec_tool.assert_not_called()
+    assert messages[0]["role"] == "tool"
+    assert "question tool is not available" in messages[0]["content"]
+
+
+def test_run_tool_call_question_disarms_listener(capsys):
+    """An interactive question call disarms the interrupt listener.
+
+    The typed answer must be echoed, so the listener is put back into
+    cooked mode around the prompt (via the ``listener_disarm`` hook); a
+    queued interrupt press is consumed too - the user is answering the
+    model's question, the run must not stop at the next tool boundary.
+    """
+    from coding_harness.main import _run_tool_call
+
+    request = InterruptRequest()
+    request.request("")
+    calls: list = []
+
+    def fake_execute(name, args, on_interrupt=None, deadline=None):
+        calls.append(name)
+        # _tool_question calls the hook around every input() read: the
+        # listener must be disarmed (cooked mode, echoed answer) before
+        # the prompt shows; the deadline keeps running in the background.
+        if on_interrupt is not None:
+            on_interrupt()
+        assert deadline is None or isinstance(deadline, float)
+        return ToolOutput(content="the answer")
+
+    messages: list = []
+    tool_call = {
+        "id": "q2",
+        "function": {"name": "question", "arguments": '{"question": "Which?"}'},
+    }
+    with (
+        mock.patch("coding_harness.tools.execute_tool", side_effect=fake_execute),
+        mock.patch.object(ui.CONSOLE, "print"),
+    ):
+        _run_tool_call(
+            tool_call,
+            messages,
+            None,
+            None,
+            None,
+            request,
+            interactive=True,
+            listener_disarm=lambda: calls.append("disarm"),
+        )
+    assert calls.count("disarm") >= 1
+    assert "question" in calls
+    assert calls[0] == "disarm"  # the listener is back to cooked mode first
+    assert not request.pending
+    assert messages[0]["content"].startswith("the answer")
+
+
+def test_run_tool_call_question_runs_without_spinner(capsys):
+    """The question prompt has no spinner: it would fight the echo.
+
+    The spinner's Live view would repaint over the typed characters (the
+    answer appeared character by character, one line only after Enter),
+    so the question tool runs without one - the step deadline still
+    applies in the background (the tool closes the prompt when it passes).
+    """
+    from coding_harness.main import _run_tool_call
+
+    spins: list = []
+
+    class SpySpinner:
+        def __init__(self, message, **kwargs):
+            spins.append(message)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    def fake_execute(name, args, on_interrupt=None, deadline=None):
+        assert deadline is None or isinstance(deadline, float)
+        return ToolOutput(content="the answer")
+
+    messages: list = []
+    tool_call = {
+        "id": "q4",
+        "function": {"name": "question", "arguments": '{"question": "Which?"}'},
+    }
+    with (
+        mock.patch("coding_harness.tools.execute_tool", side_effect=fake_execute),
+        mock.patch.object(ui, "ElapsedSpinner", SpySpinner),
+        mock.patch.object(ui.CONSOLE, "print"),
+    ):
+        _run_tool_call(tool_call, messages, interactive=True)
+    assert spins == []  # no spinner for the question tool
+    assert messages[0]["content"].startswith("the answer")
+
+
+def test_run_tool_call_question_deadline_closes_prompt(capsys):
+    """The step deadline runs during a question: it closes the prompt.
+
+    The question tool has no spinner, so the step deadline keeps running
+    in the background: a SIGALRM timer closes the blocking prompt with a
+    KeyboardInterrupt when it passes - the question ends like an empty
+    one instead of waiting for an answer that may never come.
+    """
+    import time
+
+    from coding_harness.main import _run_tool_call
+
+    reads: list = []
+    deadline = time.monotonic() + 5.0
+
+    def fake_input(prompt=""):
+        reads.append(prompt)
+        # The read blocks past the deadline: the SIGALRM handler must
+        # interrupt it (EINTR) and raise KeyboardInterrupt.
+        time.sleep(8.0)
+        return "should not be reached"
+
+    messages: list = []
+    tool_call = {
+        "id": "q5",
+        "function": {"name": "question", "arguments": '{"question": "Which?"}'},
+    }
+    with (
+        mock.patch("builtins.input", fake_input),
+        mock.patch.object(ui.CONSOLE, "print"),
+    ):
+        _run_tool_call(
+            tool_call,
+            messages,
+            deadline,
+            interactive=True,
+        )
+    assert len(reads) == 1  # the read started, then was closed by the alarm
+    assert messages[0]["content"].startswith("(the user did not answer)")
+
+
+def test_run_tool_call_question_answer_before_deadline(capsys):
+    """A question answered before the deadline is undisturbed."""
+    import time
+
+    from coding_harness.main import _run_tool_call
+
+    deadline = time.monotonic() + 5.0
+
+    def fake_input(prompt=""):
+        time.sleep(0.1)  # well within the deadline
+        return "master"
+
+    messages: list = []
+    tool_call = {
+        "id": "q6",
+        "function": {"name": "question", "arguments": '{"question": "Which?"}'},
+    }
+    with (
+        mock.patch("builtins.input", fake_input),
+        mock.patch.object(ui.CONSOLE, "print"),
+    ):
+        _run_tool_call(
+            tool_call,
+            messages,
+            deadline,
+            interactive=True,
+        )
+    assert messages[0]["content"].startswith("master")
+
+
+def test_run_tool_call_question_non_interactive_ignores_queued_press(capsys):
+    """A queued press still stops the step before a refused question call."""
+    from coding_harness.main import _run_tool_call
+
+    request = InterruptRequest()
+    request.request("")
+    messages: list = []
+    tool_call = {
+        "id": "q3",
+        "function": {"name": "question", "arguments": '{"question": "Which?"}'},
+    }
+    with (
+        mock.patch("coding_harness.tools.execute_tool") as exec_tool,
+        mock.patch.object(ui.CONSOLE, "print"),
+    ):
+        _run_tool_call(tool_call, messages, None, None, None, request)
+    exec_tool.assert_not_called()
+    assert messages == []
+    assert request.pending
+
+
 def test_run_tool_call_reports_tool_exception(capsys):
     """A tool raising an unexpected exception is reported, not propagated."""
     from coding_harness.main import _run_tool_call

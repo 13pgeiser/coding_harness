@@ -9,12 +9,15 @@ a :class:`coding_harness.ui.ToolOutput`: ``content`` is fed back to the
 model, ``display`` is the rich renderable shown to the human.
 """
 
+import ctypes
 import json
 import os
 import select
 import signal
 import subprocess
 import sys
+import threading
+import time
 from typing import Any
 
 from coding_harness import guard as guard_module
@@ -441,25 +444,123 @@ def _tool_multi_edit(args: dict) -> ui.ToolOutput:
     )
 
 
+def _inject_keyboard_interrupt(thread_id: int) -> bool:
+    """Raise ``KeyboardInterrupt`` into thread ``thread_id`` (best effort).
+
+    Used to close a blocking prompt when no signal is available: an
+    exception raised in another thread only kills that thread, so the
+    injection goes through the CPython async-exception API instead. It
+    fires at the next bytecode boundary of the target thread. Returns
+    True when the exception was injected.
+    """
+    try:
+        count = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_long(thread_id), ctypes.py_object(KeyboardInterrupt)
+        )
+    except (OSError, AttributeError):
+        return False
+    if count == 0:
+        return False
+    if count > 1:
+        # Should not happen (one thread id), but undo the partial set.
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_long(thread_id), None)
+    return True
+
+
+def _raise_on_alarm(signum, frame):
+    """The SIGALRM handler: close a blocking prompt like a Ctrl-C."""
+    raise KeyboardInterrupt
+
+
+def _read_answer_line(prompt: str, deadline: float | None = None) -> str:
+    """Read one answer line, cancelled at ``deadline``.
+
+    The deadline runs in the background: a SIGALRM timer (interrupting
+    the blocking ``input()`` via EINTR) closes the prompt with a
+    ``KeyboardInterrupt`` when it passes - the question then ends like an
+    empty one. Where no signal is available (a non-main thread, Windows),
+    a watchdog thread injects the ``KeyboardInterrupt`` into the reading
+    thread instead (best effort: it fires at its next bytecode boundary).
+    """
+    if deadline is None:
+        return input(prompt)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise KeyboardInterrupt
+    try:
+        old_handler = signal.signal(signal.SIGALRM, _raise_on_alarm)
+    except (ValueError, OSError, AttributeError):
+        old_handler = None  # not the main thread (or no SIGALRM): fall back
+    if old_handler is not None:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining)
+            return input(prompt)
+        finally:
+            # ITIMER_REAL is one-shot, so cancel-then-restore is safe even
+            # if the alarm fired in between.
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old_handler)
+    # Fallback: a watchdog thread injects the KeyboardInterrupt into the
+    # reading thread when the deadline passes. The timer is cancelled as
+    # soon as the read ends, so the join below never waits for nothing.
+    stopped = threading.Event()
+    fired = threading.Event()
+    target = threading.get_ident()
+
+    def _watch():
+        if stopped.wait(timeout=remaining):
+            return
+        fired.set()
+        _inject_keyboard_interrupt(target)
+
+    watchdog = threading.Thread(target=_watch, daemon=True)
+    watchdog.start()
+    try:
+        return input(prompt)
+    finally:
+        stopped.set()
+        if not fired.is_set():
+            # The read ended before the deadline: no injection to wait
+            # for, the watchdog exits on its own.
+            watchdog.join(timeout=0)
+        else:
+            watchdog.join(timeout=1.0)
+
+
 def question_prompt() -> str:
     """The prompt shown when the model asks a question via the tool."""
     return "question (your answer goes to the model, empty line to finish): "
 
 
-def _tool_question(args: dict) -> ui.ToolOutput:
+def _tool_question(
+    args: dict, on_interrupt=None, deadline: float | None = None
+) -> ui.ToolOutput:
     """Ask the user a question (interactive sessions only) and wait.
 
     The answer is read as multi-line free text: empty lines end the
-    input. The question is shown in a violet box (like a model message),
-    the answer is fed back to the model verbatim.
+    input. The question is shown in a violet box (like a model message)
+    and the answer is fed back to the model verbatim. There is no
+    spinner around the prompt on purpose: the caller runs the tool
+    without one, so the terminal echoes the typing character by character
+    (the caller disarms the interrupt listener around the prompt, putting
+    the terminal back into cooked mode).
+
+    ``on_interrupt`` is called before every ``input()`` read (the caller
+    restores the terminal there). ``deadline`` (the ``time.monotonic()``
+    value at which the step is cancelled) runs in the background: it
+    closes the blocking prompt with a ``KeyboardInterrupt`` when it
+    passes - the question ends like an empty one.
     """
     _require(args, "question")
     question = args["question"]
     ui.CONSOLE.print(ui.message_panel(question, title="question"))
     lines: list[str] = []
+    prompt = question_prompt()
     while True:
+        if on_interrupt is not None:
+            on_interrupt()
         try:
-            line = input(question_prompt())
+            line = _read_answer_line(prompt, deadline)
         except (EOFError, KeyboardInterrupt):
             break
         if not line:
@@ -480,13 +581,30 @@ _TOOL_FUNCTIONS = {
     QUESTION_TOOL: _tool_question,
 }
 
+# The question tool is the only one that reads user input: ``execute_tool``
+# passes the interrupt hook to this handler only (the other handlers take
+# the arguments alone). The set keeps the type checker happy about the
+# mixed handler signatures.
+_INPUT_TOOLS = frozenset({QUESTION_TOOL})
+
 
 def _cap_content(content: str) -> str:
     """Limit tool output fed back to the model to MAX_TOOL_TOKEN tokens."""
     return cap_tokens(content, MAX_TOOL_TOKEN)
 
 
-def execute_tool(name: str, args: dict) -> ui.ToolOutput:
+def execute_tool(
+    name: str, args: dict, on_interrupt=None, deadline=None
+) -> ui.ToolOutput:
+    """Run one tool; the hooks reach the input-reading tools.
+
+    ``on_interrupt`` (optional) is called before every ``input()`` read of
+    a tool that asks the user something (currently only ``question``): the
+    caller can disarm its terminal handling there, so the answer is typed
+    in the terminal's normal (cooked) mode with echo. ``deadline``
+    (optional, ``time.monotonic()``) is the caller's step deadline: it
+    closes a blocking question prompt when it passes.
+    """
     try:
         func = _TOOL_FUNCTIONS.get(name)
         if func is None:
@@ -498,7 +616,13 @@ def execute_tool(name: str, args: dict) -> ui.ToolOutput:
             return ui.ToolOutput(
                 content=f"Error: arguments for '{name}' must be an object"
             )
-        output = func(args)
+        if on_interrupt is not None or deadline is not None:
+            if name in _INPUT_TOOLS:
+                output = _tool_question(args, on_interrupt, deadline)
+            else:
+                output = func(args)
+        else:
+            output = func(args)
     except Exception as e:  # noqa: BLE001 - tool failures are reported back to the model
         return ui.ToolOutput(content=f"Error executing {name}: {e!s}")
     output.content = _cap_content(output.content)
