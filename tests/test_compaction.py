@@ -306,7 +306,7 @@ def test_update_checkpoint_empty_content_becomes_empty_string():
 
 def test_update_checkpoint_returns_none_on_permanent_failure(monkeypatch):
     """A proxy that fails after the retries yields None, not an exception (H3)."""
-    monkeypatch.setattr("coding_harness.retry.RETRY_DELAY", 0)
+    monkeypatch.setattr(retry_module.time, "sleep", lambda s: None)
     client = mock.MagicMock()
     client.chat.completions.create.side_effect = RuntimeError("proxy exploded")
     assert update_checkpoint(client, "m", None, []) is None
@@ -315,7 +315,7 @@ def test_update_checkpoint_returns_none_on_permanent_failure(monkeypatch):
 
 def test_update_checkpoint_retries_transient_failure(monkeypatch):
     """The first attempt fails, the retry succeeds."""
-    monkeypatch.setattr("coding_harness.retry.RETRY_DELAY", 0)
+    monkeypatch.setattr(retry_module.time, "sleep", lambda s: None)
     client = mock.MagicMock()
     good = fake_client("### CHECKPOINT\nnew state")
     client.chat.completions.create.side_effect = [
@@ -999,7 +999,7 @@ def test_update_checkpoint_chunks_oversized_middle_slice():
 
 def test_update_checkpoint_permanent_failure_on_later_chunk(monkeypatch):
     """A failing later chunk yields None (the whole update is dropped)."""
-    monkeypatch.setattr("coding_harness.retry.RETRY_DELAY", 0)
+    monkeypatch.setattr(retry_module.time, "sleep", lambda s: None)
     calls = {"n": 0}
 
     def create(**kwargs):

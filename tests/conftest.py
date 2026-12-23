@@ -9,6 +9,25 @@ suites stay consistent when the client usage changes.
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cwd(tmp_path, monkeypatch):
+    """Run every test in its own temporary working directory.
+
+    The suite is executed in parallel (pytest-xdist) and the harness reads
+    process-global state from the working directory: ``os.getcwd()`` feeds
+    the session-log path and the ``TASK.md`` check in ``main()``. With
+    several workers sharing the repository directory, one test's ``main()``
+    call could see another's ``.coding_harness_session.jsonl`` (resume
+    prompt, session file deleted on a clean exit) or ``TASK.md``. An
+    autouse chdir into a per-test ``tmp_path`` makes the working directory
+    a per-test resource, like the tmp directories the tests already use.
+    """
+    monkeypatch.chdir(tmp_path)
+
+
 # --- streaming chunks (test_agent) -------------------------------------------
 
 

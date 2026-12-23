@@ -127,7 +127,7 @@ this prompt too.
 | ---------- | ----------------------------------------------------------------------------- |
 | `make run` | Create the venv if needed and start the application (`ARGS` passes CLI flags). |
 | `make setup` | Create the virtual environment if it does not exist.                        |
-| `make check` | Install dev requirements (if needed), run the linters (`ruff`, `ty`) and the unit tests with a coverage report (100% required). |
+| `make check` | Install dev requirements (if needed), run the linters (`ruff`, `ty`) and the unit tests with a coverage report (100% required). The tests run in parallel on all cores (`pytest-xdist`, one worker per core). |
 | `make release` | Build a single-file executable (`dist/coding_harness`) with PyInstaller.   |
 | `make install` | Depends on `release` and copies the executable to `~/bin`.                 |
 | `make mrproper` | Remove the venv and all build artifacts.                                   |

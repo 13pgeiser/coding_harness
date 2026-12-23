@@ -8,8 +8,13 @@ Minimal coding harness.
   - `make setup`: creates the venv if it does not exist
   - `make check`: installs the dev requirements (if needed), runs the linters
     (`ruff check`, `ruff format --check` and `ty check`) and runs the unit
-    tests with a coverage report (`pytest` + `pytest-cov`, 100% coverage
-    required; configured in `pytest.ini`)
+    tests with a coverage report (`pytest` + `pytest-cov` + `pytest-xdist`,
+    100% coverage required; configured in `pytest.ini`). The tests run in
+    parallel (`-n auto`, one worker per core, `--dist loadfile`); the suite
+    is xdist-safe: every test runs in its own temporary working directory
+    (an autouse `conftest.py` fixture chdirs into a per-test `tmp_path`),
+    because `main()` derives the session-log path and the TASK.md check
+    from `os.getcwd()`.
   - `make release`: builds a single-file executable (`dist/coding_harness`)
     with PyInstaller
   - `make install`: depends on `release` and copies the executable to `~/bin`
@@ -17,7 +22,7 @@ Minimal coding harness.
 - Extra CLI arguments can be passed via `ARGS`, e.g. `make run ARGS="--model my-model"`.
 
 Runtime dependencies live in `requirements.txt`, development dependencies
-(`pytest`, `pytest-cov`, `ruff`, `ty`, `pyinstaller`) in
+(`pytest`, `pytest-cov`, `pytest-xdist`, `ruff`, `ty`, `pyinstaller`) in
 `requirements-dev.txt`.
 
 ## Prompt

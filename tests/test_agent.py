@@ -127,9 +127,11 @@ def test_run_agent_shows_estimated_context_on_first_step(capsys):
     assert f"Step 1 | context {estimate:,} / 20,000" in out
 
 
-def test_run_agent_context_counter_survives_compaction(capsys, tmp_path):
+def test_run_agent_context_counter_survives_compaction(capsys, tmp_path, monkeypatch):
     """After a compaction the counter is re-estimated, not blanked."""
     from coding_harness.compaction import Compactor, SessionLog
+
+    monkeypatch.chdir(tmp_path)  # the compactor's session log lives here
 
     # A history with an old, heavy middle slice: the compactor prunes the
     # tool output, summarizes the middle and re-estimates the context.
@@ -876,8 +878,8 @@ def test_run_agent_retries_transient_failures(capsys):
         [make_chunk(content="finally")],
     ]
     with (
-        mock.patch.object(retry_module, "RETRY_DELAY", 0.0),
         mock.patch.object(retry_module.time, "sleep") as sleep_mock,
+        mock.patch.object(retry_module, "RETRY_DELAY", 0.0),
     ):
         run_agent(client, "m", [{"role": "user", "content": "task"}])
     assert sleep_mock.call_count == retry_module.MAX_RETRY
@@ -890,8 +892,8 @@ def test_run_agent_gives_up_after_max_retries():
     client = mock.MagicMock()
     client.chat.completions.create.side_effect = ConnectionError("down")
     with (
-        mock.patch.object(retry_module, "RETRY_DELAY", 0.0),
         mock.patch.object(retry_module.time, "sleep"),
+        mock.patch.object(retry_module, "RETRY_DELAY", 0.0),
         pytest.raises(SystemExit) as exc,
     ):
         run_agent(client, "m", [{"role": "user", "content": "task"}])
@@ -996,6 +998,9 @@ def _run_main(argv, models=None, inputs=None, tmp_path=None, has_task_md=False):
         ),
         mock.patch("coding_harness.main.OpenAI", return_value=client),
         mock.patch("coding_harness.main.run_agent") as run_agent_mock,
+        # The docker-warning pause is a real 3s sleep; silence it (the
+        # dedicated docker tests cover it).
+        mock.patch("coding_harness.main.time.sleep"),
     ):
         main()
     return client, run_agent_mock
@@ -1061,6 +1066,9 @@ def test_main_configures_openai_client(tmp_path):
         ),
         mock.patch("coding_harness.main.OpenAI") as openai,
         mock.patch("coding_harness.main.run_agent", return_value=None),
+        # The docker-warning pause is a real 3s sleep; silence it (the
+        # dedicated docker tests cover it).
+        mock.patch("coding_harness.main.time.sleep"),
     ):
         main()
     openai.assert_called_once_with(
@@ -1077,6 +1085,9 @@ def test_module_entry_point():
         mock.patch.object(sys, "argv", ["coding_harness", "--model", "m", "--exit"]),
         mock.patch.object(sys, "stdin", _FakeStdin()),
         mock.patch("coding_harness.main.OpenAI"),
+        # The docker-warning pause is a real 3s sleep; silence it (the
+        # dedicated docker tests cover it).
+        mock.patch("coding_harness.main.time.sleep"),
         mock.patch("coding_harness.main.run_agent") as run_agent_mock,
     ):
         runpy.run_module("coding_harness", run_name="__main__")
@@ -1201,6 +1212,9 @@ def _run_main_real(argv, models=None, session_path_value=None):
         mock.patch.object(sys, "argv", ["coding_harness"] + argv),
         mock.patch("coding_harness.main.OpenAI", return_value=client),
         mock.patch("coding_harness.main.run_agent"),
+        # The docker-warning pause is a real 3s sleep; silence it (the
+        # dedicated docker tests cover it).
+        mock.patch("coding_harness.main.time.sleep"),
         mock.patch(
             "coding_harness.main.session_path",
             return_value=session_path_value,
@@ -1807,6 +1821,9 @@ def test_main_compact_at_the_interruption_prompt_continues_without_idle_prompt(
     stack.enter_context(
         mock.patch("coding_harness.main.Compactor", side_effect=make_compactor)
     )
+    # The docker-warning pause of main() is a real 3s sleep; silence it
+    # (the real sleep is still exercised by the dedicated docker tests).
+    stack.enter_context(mock.patch("coding_harness.main.time.sleep"))
     with stack:
         main()
 
