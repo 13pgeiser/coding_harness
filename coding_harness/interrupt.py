@@ -1,16 +1,17 @@
 """Interrupt support: queue a follow-up message while the agent runs.
 
-The run can be interrupted with Ctrl-C (or ESC) to give the model more
-context: the press is *queued* (not acted on immediately), the run stops
-after the current step (at the next safe point, between steps or tool
-calls) and the queued text continues the conversation.
+The run can be interrupted with ESC to give the model more context: the
+press is *queued* (not acted on immediately), the run stops after the
+current step (at the next safe point, between steps or tool calls) and
+the queued text continues the conversation. Ctrl-C "just" stops the
+running tool: it is left to the terminal (ISIG stays on), so the
+KeyboardInterrupt it raises is handled by the normal input() prompts.
 
 The key press is picked up by a background listener thread that puts the
-terminal into cbreak mode (no line buffering, Ctrl-C not interpreted as
-SIGINT). The cbreak mode must be armed on the main thread *before* the
-run can be interrupted - a background thread would race against the
-first key press, and a Ctrl-C arriving first would kill the run with a
-KeyboardInterrupt. :meth:`InterruptListener.arm` does exactly that;
+terminal into cbreak mode (no line buffering, no echo). The cbreak mode
+must be armed on the main thread *before* the run can be interrupted -
+a background thread would race against the first key press.
+:meth:`InterruptListener.arm` does exactly that;
 :meth:`InterruptListener.disarm` restores the cooked mode whenever the
 terminal is needed normally (``input()`` prompts, program exit).
 """
@@ -20,6 +21,8 @@ import select
 import sys
 import threading
 
+from coding_harness import prompt as prompt_module
+
 try:
     import termios
     import tty
@@ -28,9 +31,24 @@ except ImportError:  # pragma: no cover - not available on every platform
     tty = None
 
 # The interruption keys shown next to the spinner.
-KEY_HINT = "Ctrl-C / ESC"
+KEY_HINT = "ESC"
 # Poll interval (seconds) of the background key listener.
 POLL_INTERVAL = 0.05
+# The session interactivity gate: True while the session can talk to the
+# user (an interactive prompt, no --exit). main() sets it for the whole
+# run; the press/stopped notices are shown only when it is True.
+_INTERACTIVE = False
+
+
+def set_interactive(value: bool) -> None:
+    """Open/close the session interactivity gate for the press notices."""
+    global _INTERACTIVE
+    _INTERACTIVE = bool(value)
+
+
+def session_interactive() -> bool:
+    """The session interactivity gate (set by :func:`coding_harness.main`)."""
+    return _INTERACTIVE
 
 
 class InterruptRequest:
@@ -131,10 +149,11 @@ class InterruptListener:
             fd = raw.fileno()
             old = termios.tcgetattr(fd)
             new = list(old)
-            # cbreak: no line buffering, no echo - and crucially ISIG
-            # off, so Ctrl-C arrives as a key press instead of a SIGINT
-            # (tty.cfmakecbreak alone would leave ISIG on).
-            new[3] &= ~termios.ISIG
+            # cbreak: no line buffering, no echo. ISIG stays *on*: a
+            # Ctrl-C press "just" stops the running tool (the SIGINT it
+            # raises is handled by the normal input() prompts), while a
+            # lone ESC press is queued by the listener to stop after
+            # the current step.
             if tty is not None:
                 tty.cfmakecbreak(new)
             termios.tcsetattr(fd, termios.TCSADRAIN, new)
@@ -188,8 +207,11 @@ def key_hint() -> str | None:
     """The interruption keys shown next to the spinner (None: not a TTY).
 
     The keys are only readable while the run owns the terminal, so the
-    hint is shown for interactive sessions only.
+    hint is shown for interactive sessions only (the session gate must
+    be open - not with --exit).
     """
+    if not _INTERACTIVE:
+        return None
     try:
         return KEY_HINT if sys.stdin.isatty() else None
     except (OSError, ValueError, AttributeError):
@@ -199,16 +221,16 @@ def key_hint() -> str | None:
 def _read_key(raw) -> str | None:
     """Read one key press from ``raw`` (a cbreak-mode stdin).
 
-    Returns ``"esc"``, ``"ctrl-c"`` or None when nothing arrived within
+    Returns ``"esc"`` or None when nothing arrived within
     ``POLL_INTERVAL``. A lone ESC press (exactly one ``\\x1b`` byte) is
     told from an escape sequence (arrow keys and friends, which arrive as
-    several bytes in one read) by the length of the received bytes.
+    several bytes in one read) by the length of the received bytes. A
+    Ctrl-C byte never shows up here: ISIG stays on, so the terminal
+    turns it into a SIGINT instead of queueing it as a key press.
     """
     if not select.select([raw], [], [], POLL_INTERVAL)[0]:
         return None
     data = os.read(raw.fileno(), 16)
-    if data[:1] == b"\x03":  # Ctrl-C
-        return "ctrl-c"
     if data == b"\x1b":  # lone ESC press
         return "esc"
     return None
@@ -231,13 +253,14 @@ def ask_interruption(request: InterruptRequest, lines: list[str] | None = None) 
     """Queue an interruption: stop after the current step, with this text.
 
     The follow-up context is asked first (an empty reply is fine - the
-    request then only stops the run after the current step). The prompt
-    is read on the terminal the press arrived on, not the process stdin
-    (a press on a piped-stdin session must never block a prompt).
-    ``lines`` optionally collects the typed lines (used by the tests);
-    the prompt actually shown is returned.
+    request then only stops the run after the current step, and
+    ``/continue`` at the prompt resumes the agent with no extra text).
+    The prompt is read on the terminal the press arrived on, not the
+    process stdin (a press on a piped-stdin session must never block a
+    prompt). ``lines`` optionally collects the typed lines (used by the
+    tests); the prompt actually shown is returned.
     """
-    prompt = "interrupt (add context or /command, empty line to finish): "
+    prompt = prompt_module.CONTEXT_PROMPT
     text = _ask_message(lines if lines is not None else [], prompt)
     request.request(text)
     request.ask_context()

@@ -361,13 +361,18 @@ class PromptSession:
         compaction keeps working when the user does nothing. At the
         context prompt (``idle=False``) ``/compact`` and ``/init`` both
         return :data:`ACTION_CONTINUE_RUN` (the agent continues right
-        away, no idle prompt in between).
+        away, no idle prompt in between). ``/continue`` is a no-op at
+        every prompt (it only resumes after a mistaken ESC press).
         """
         name = decode_command(command)
         if name is None:
             return ACTION_TEXT
         if name == "exit":
             return ACTION_EXIT
+        if name == "continue":
+            # /continue is a no-op: it only resumes the conversation
+            # after a mistaken ESC press (no extra context to deliver).
+            return ACTION_CONTINUE
         if name == "compact":
             self._compact()
             return ACTION_CONTINUE if idle else ACTION_CONTINUE_RUN

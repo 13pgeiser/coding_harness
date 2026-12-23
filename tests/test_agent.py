@@ -7,7 +7,7 @@ import runpy
 import sys
 import tempfile
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -21,6 +21,7 @@ from conftest import (
     tool_contents,
 )
 
+from coding_harness import interrupt as interrupt_module
 from coding_harness import ui
 from coding_harness.compaction import Compactor
 from coding_harness.guard import LoopGuard
@@ -488,15 +489,16 @@ def test_stream_completion_reports_queued_interrupt(capsys):
     def record():
         callbacks.append(None)
 
-    content, calls, _, interrupted = _stream_completion(
-        client,
-        "m",
-        [{"role": "user", "content": "task"}],
-        interrupt=request,
-        on_interrupt=record,
-    )
+    with _interactive_gate(True):
+        content, tool_calls, _, interrupted = _stream_completion(
+            client,
+            "m",
+            [{"role": "user", "content": "task"}],
+            interrupt=request,
+            on_interrupt=record,
+        )
     assert content == "all done"
-    assert calls == []
+    assert tool_calls == []
     assert interrupted is True
     assert callbacks == [None]  # on_interrupt() called once, no arguments
     out = capsys.readouterr().out
@@ -1598,9 +1600,10 @@ def _interrupt_with_command(monkeypatch, command, runs=None, inputs=None, on_run
     """Patch main() for a run whose interrupt is answered with ``command``.
 
     Returns ``(runs, stack)``. The interrupt key is queued during the
-    first run; the "interrupt (add context ...)" prompt
-    (:func:`ask_interruption`) is patched to answer with ``command``, so
-    the queued follow-up text of the interruption is ``command``.
+    first run; the context prompt (:func:`ask_interruption`, using
+    :data:`coding_harness.prompt.CONTEXT_PROMPT`) is patched to answer
+    with ``command``, so the queued follow-up text of the interruption
+    is ``command``.
     ``runs`` optionally overrides the run list (when the caller patches
     the collaborators after the stack was built); ``inputs`` optionally
     replaces the ``input()`` behaviour of the helper (a callable - used
@@ -1650,6 +1653,9 @@ def _interrupt_with_command(monkeypatch, command, runs=None, inputs=None, on_run
             side_effect=lambda request, lines=None: request.request(command),
         )
     )
+    # The press/stopped notices are interactive-only; the fake sys of
+    # these tests has no real terminal, so the gate is forced open.
+    stack.enter_context(_interactive_gate(True))
     return runs, stack
 
 
@@ -3230,6 +3236,22 @@ def test_run_agent_cancels_at_loop_check_between_tool_calls(capsys):
     assert "cancelled" in messages[-1]["content"]
 
 
+@contextmanager
+def _interactive_gate(value: bool):
+    """Open/close the session interactivity gate for one test.
+
+    The press/stopped notices are shown only in an interactive session
+    (no --exit, tty stdin); the gate lives on the interrupt module and
+    is set by main(), so the tests set it directly.
+    """
+    previous = interrupt_module.session_interactive()
+    interrupt_module.set_interactive(value)
+    try:
+        yield
+    finally:
+        interrupt_module.set_interactive(previous)
+
+
 def _interrupt_stream(request, text=None, chunks=3):
     """Chunk stream that presses the interrupt key mid-way."""
 
@@ -3287,7 +3309,8 @@ def test_run_agent_stops_after_interrupted_step(capsys):
     messages = [{"role": "user", "content": "hi"}]
 
     # The interrupted step finished (its reply is kept) ...
-    run_agent(client, "test-model", messages, interrupt=request)
+    with _interactive_gate(True):
+        run_agent(client, "test-model", messages, interrupt=request)
 
     assert messages[-1]["role"] == "assistant"
     assert messages[-1]["content"] == "answer 0answer 1answer 2"
@@ -3308,7 +3331,8 @@ def test_run_agent_interrupt_without_text_stops_run(capsys):
     request = InterruptRequest()
     client = make_client(_interrupt_stream(request, text="", chunks=2))
     messages = [{"role": "user", "content": "hi"}]
-    run_agent(client, "test-model", messages, interrupt=request)
+    with _interactive_gate(True):
+        run_agent(client, "test-model", messages, interrupt=request)
 
     assert messages[-1]["content"] == "answer 0answer 1"
     assert client.chat.completions.create.call_count == 1
@@ -3351,7 +3375,10 @@ def test_run_agent_asks_pending_context_at_safe_point(capsys):
             },
         )(),
     )
-    with monkey, tty:
+    # The interactive gate of the press/stopped messages: the fake sys
+    # has no real stdin, so the gate is patched to "interactive".
+    gate = _interactive_gate(True)
+    with monkey, tty, gate:
         run_agent(client, "test-model", messages, interrupt=request)
 
     assert asked == [request]
@@ -3371,7 +3398,8 @@ def test_run_agent_interrupt_before_first_chunk(capsys):
     request.request("stop now")  # pressed before streaming even started
     client = make_client(_interrupt_stream(request, text="stop now", chunks=1))
     messages = [{"role": "user", "content": "hi"}]
-    run_agent(client, "test-model", messages, interrupt=request)
+    with _interactive_gate(True):
+        run_agent(client, "test-model", messages, interrupt=request)
 
     assert messages[-1]["content"] == "answer 0"
     assert client.chat.completions.create.call_count == 1
@@ -3401,8 +3429,11 @@ def test_run_agent_interrupt_stops_between_tools(tmp_path, capsys):
 
     client = make_client(iter(tool_stream()))
     messages = [{"role": "user", "content": "task"}]
-    with mock.patch(
-        "coding_harness.tools.execute_tool", side_effect=press_after_first_tool
+    with (
+        mock.patch(
+            "coding_harness.tools.execute_tool", side_effect=press_after_first_tool
+        ),
+        _interactive_gate(True),
     ):
         run_agent(client, "test-model", messages, interrupt=request)
 
@@ -3414,6 +3445,100 @@ def test_run_agent_interrupt_stops_between_tools(tmp_path, capsys):
     # The queued message is still pending for the caller.
     assert request.pending
     assert request.text == "extra context"
+
+
+def test_run_agent_stopped_message_is_interactive_only(tmp_path, capsys):
+    """The stopped-after-step message is never shown with --exit.
+
+    The key press messages and the follow-up notice only make sense
+    when there is a user to give more context to; in the non-interactive
+    mode (--exit) the run stops silently.
+    """
+
+    f = tmp_path / "f.txt"
+    f.write_text("hello world", encoding="utf-8")
+    request = InterruptRequest()
+
+    def press_after_first_tool(*args, **kwargs):
+        request.request("extra context")
+        return ToolOutput(content="ok")
+
+    def tool_stream():
+        yield make_chunk(
+            tool_calls=[
+                make_fragment(0, "a1", "read_file", json.dumps({"path": str(f)})),
+                make_fragment(1, "a2", "read_file", json.dumps({"path": str(f)})),
+            ]
+        )
+        yield make_chunk(usage=make_usage(10), with_choice=False)
+
+    client = make_client(iter(tool_stream()))
+    messages = [{"role": "user", "content": "task"}]
+    with (
+        mock.patch(
+            "coding_harness.tools.execute_tool", side_effect=press_after_first_tool
+        ),
+        _interactive_gate(False),
+    ):
+        run_agent(client, "test-model", messages, interrupt=request)
+
+    out = capsys.readouterr().out
+    assert "Interrupt queued" not in out
+    assert "Stopped after this step" not in out
+    # The first tool still ran; the run stopped after the step.
+    assert out.count("read_file(") == 1
+    assert request.pending
+
+
+def test_run_agent_tool_boundary_message_follows_the_gate(tmp_path, capsys):
+    """The tool-boundary press notice appears only in the interactive mode."""
+
+    f = tmp_path / "f.txt"
+    f.write_text("hello world", encoding="utf-8")
+
+    def tool_stream():
+        yield make_chunk(
+            tool_calls=[
+                make_fragment(0, "a1", "read_file", json.dumps({"path": str(f)})),
+                make_fragment(1, "a2", "read_file", json.dumps({"path": str(f)})),
+            ]
+        )
+        yield make_chunk(usage=make_usage(10), with_choice=False)
+
+    def run_with(gate):
+        request = InterruptRequest()
+        request.request("stop now")  # queued before the step's tools run
+        client = make_client(iter(tool_stream()))
+        messages = [{"role": "user", "content": "task"}]
+        with (
+            mock.patch("coding_harness.tools.execute_tool") as exec_mock,
+            _interactive_gate(gate),
+        ):
+            exec_mock.return_value = ToolOutput(content="ok")
+            run_agent(client, "test-model", messages, interrupt=request)
+        return capsys.readouterr().out
+
+    out = run_with(True)
+    assert "the step stops here" in out
+    # The pending press stopped the step before any tool started.
+    assert "read_file(" not in out
+
+    out = run_with(False)
+    assert "the step stops here" not in out
+    assert "Interrupt queued" not in out
+
+
+def test_stream_completion_interrupt_message_is_interactive_only():
+    """The "interrupt queued" notice is not printed in the --exit mode."""
+    request = InterruptRequest()
+    request.request("stop now")
+    client = make_client([make_chunk(content="answer")])
+    with _interactive_gate(False):
+        content, _calls, _, interrupted = _stream_completion(
+            client, "m", [{"role": "user", "content": "task"}], interrupt=request
+        )
+    assert content == "answer"
+    assert interrupted is True
 
 
 def test_trigger_interrupt_queues_the_press():

@@ -1,21 +1,44 @@
 """Rich terminal UI: panels, live reasoning view, elapsed spinner and diffs."""
 
 import difflib
+import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Self
+from typing import Literal, Self
 
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.panel import Panel
 from rich.spinner import Spinner
+from rich.table import Table
 from rich.text import Text
 
 # Maximum number of lines shown per tool output. 0 means "show everything".
 MAX_TOOL_LINES = 50
 
-CONSOLE = Console()
+
+def _color_system() -> Literal["auto", "256", "truecolor"]:
+    """The rich color system to use for the UI console.
+
+    On a real terminal, force at least 256 colors (truecolor when
+    ``COLORTERM`` advertises it): with a bare ``TERM`` (e.g. ``xterm``
+    without ``COLORTERM``) rich detects only the 16 basic ANSI colors
+    and downgrades hex styles to them - and some terminals remap the
+    basic "yellow" (color 3) to brown (Solarized-style palettes), while
+    their 256-color entries render correctly (the reasoning text
+    already relies on that). Off a terminal (piped stdout, e.g. in the
+    tests) keep rich's auto-detection, which stays colorless.
+    """
+    if not sys.stdout.isatty():
+        return "auto"
+    if os.environ.get("COLORTERM", "").strip().lower() in ("truecolor", "24bit"):
+        return "truecolor"
+    return "256"
+
+
+CONSOLE = Console(color_system=_color_system())
 
 
 @dataclass
@@ -99,7 +122,15 @@ def reasoning_panel(text: str) -> Panel:
         body = Text.assemble(
             (f"[... {hidden} earlier line(s) hidden]\n", "dim orange1"), body
         )
-    return Panel(body, title="reasoning", border_style="yellow", title_align="left")
+    return Panel(
+        body,
+        # Truecolor hex, not the ANSI name: some terminals remap the
+        # basic "yellow" (color 3) to brown (e.g. Solarized palettes),
+        # while fixed colors like this render exactly.
+        title="reasoning",
+        border_style="#ffff55",
+        title_align="left",
+    )
 
 
 def message_panel(content: str, title: str = "model") -> Panel:
@@ -164,12 +195,16 @@ def shell_panel(
 
 
 def interrupt_hint(keys: str | None) -> str:
-    """Yellow hint shown next to the spinner while the run can be stopped.
+    """Rich markup hint shown next to the spinner while the run stops.
 
-    It announces that pressing ``keys`` (e.g. ``Ctrl-C`` or ``ESC``)
-    stops the run after the current step so more context can be given.
+    It announces that pressing ``keys`` (e.g. ``ESC``) stops the run
+    after the current step so more context can be given; the text is
+    rendered yellow (see :class:`ElapsedSpinner`). The hex color is
+    used instead of the ANSI name "yellow": some terminals remap the
+    basic color 3 to brown (e.g. Solarized palettes), while this
+    fixed truecolor renders exactly.
     """
-    return f"({keys}: stop after this step to add more context)"
+    return f"[#ffff55]({keys}: stop after this step to add more context)[/]"
 
 
 class ElapsedSpinner:
@@ -202,17 +237,45 @@ class ElapsedSpinner:
         self._spinner: Spinner | None = None
 
     def _renderable(self):
-        """The spinner with the current elapsed time (frame keeps spinning)."""
+        """The spinner with the current elapsed time (frame keeps spinning).
+
+        The optional hint (an interruption notice built by the caller's
+        hint factory, e.g. :func:`interrupt_hint`) is rendered to the
+        right of the elapsed time in its own style; the factory may use
+        rich markup (e.g. the yellow interruption hint) or plain text.
+
+        The elapsed time and the hint are laid out in a grid table next
+        to the spinner frame instead of being concatenated into one
+        ``Text``: ``Spinner.render`` assembles its (cyan-styled) frame
+        with the text via ``Text.assemble``, and rich 15 leaks that
+        frame style into every styled span of the text (the yellow hint
+        would render cyan-on-top-of-yellow, looking dim brown). Table
+        cells keep their own styles, so the hint renders pure yellow.
+        """
         elapsed = f"{self._message} ({time.monotonic() - self._started_at:.1f}s)"
+        text: RenderableType
         if self._hint_factory is not None:
-            elapsed = Text.assemble(
-                (elapsed + "  ", "cyan"),
-                (self._hint_factory(self._message), "yellow"),
+            hint = self._hint_factory(self._message)
+            markup = isinstance(hint, str) and hint.startswith("[")
+            hint_text = (
+                Text.from_markup(hint) if markup else Text(hint, style="#ffff55")
             )
-        if self._spinner is None:
-            self._spinner = Spinner("dots", elapsed, style="cyan")
+            table = Table.grid(padding=(0, 2))
+            table.add_row(
+                Text(elapsed, style="cyan"),
+                hint_text,
+            )
+            text = table
         else:
-            self._spinner.update(text=elapsed)
+            text = Text(elapsed, style="cyan")
+        if self._spinner is None:
+            self._spinner = Spinner("dots", text, style="cyan")
+        else:
+            self._spinner.update(text=text)
+        # The hint text (None without a hint factory) is kept on the
+        # spinner so the tests can assert on its style (the grid-table
+        # layout hides the cells inside rich's internal storage).
+        self.hint_text = hint_text if self._hint_factory is not None else None
         return self._spinner
 
     def _tick(self) -> None:

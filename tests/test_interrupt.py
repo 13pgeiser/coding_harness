@@ -108,7 +108,7 @@ def fake_os(monkeypatch):
 
 
 def make_listener(
-    monkeypatch, termios=None, tty=None, chunks=(b"\x03",), real_thread=False
+    monkeypatch, termios=None, tty=None, chunks=(b"\x1b",), real_thread=False
 ):
     """A listener wired to a fake raw stdin and (optional) fake termios."""
     raw = FakeRaw(chunks=list(chunks))
@@ -192,11 +192,22 @@ def test_interrupt_request_stores_and_clears():
 
 
 def test_key_hint_on_tty(monkeypatch):
+    # The hint needs the session gate open (an interactive session).
+    monkeypatch.setattr(interrupt_mod, "_INTERACTIVE", True)
     monkeypatch.setattr(interrupt_mod.sys, "stdin", FakeRaw(is_tty=True), raising=False)
     assert key_hint() == interrupt_mod.KEY_HINT
+    assert interrupt_mod.KEY_HINT == "ESC"
+
+
+def test_key_hint_without_interactive_session(monkeypatch):
+    """With --exit (the gate closed) no hint is shown, even on a tty."""
+    monkeypatch.setattr(interrupt_mod, "_INTERACTIVE", False)
+    monkeypatch.setattr(interrupt_mod.sys, "stdin", FakeRaw(is_tty=True), raising=False)
+    assert key_hint() is None
 
 
 def test_key_hint_without_tty(monkeypatch):
+    monkeypatch.setattr(interrupt_mod, "_INTERACTIVE", True)
     monkeypatch.setattr(
         interrupt_mod, "sys", type("sys", (), {"stdin": FakeRaw(is_tty=False)})()
     )
@@ -204,6 +215,7 @@ def test_key_hint_without_tty(monkeypatch):
 
 
 def test_key_hint_broken_stdin(monkeypatch):
+    monkeypatch.setattr(interrupt_mod, "_INTERACTIVE", True)
     monkeypatch.setattr(
         interrupt_mod, "sys", type("sys", (), {"stdin": FakeRaw(fail=True)})()
     )
@@ -223,13 +235,17 @@ def test_ask_interruption_queues_typed_lines(monkeypatch):
         return "extra" if len(lines) < 1 else ""
 
     monkeypatch.setattr("builtins.input", fake_input)
-    ask_interruption(request, lines)
+    prompt = ask_interruption(request, lines)
     assert lines == ["extra"]
     assert request.pending
     assert request.answered
     assert request.text == "extra"
     assert request.requested
-    assert prompts and prompts[0].startswith("interrupt")
+    from coding_harness import prompt as prompt_module
+
+    # The shared context prompt is used (shown for every typed line).
+    assert prompt == prompt_module.CONTEXT_PROMPT
+    assert prompts == [prompt_module.CONTEXT_PROMPT, prompt_module.CONTEXT_PROMPT]
 
 
 def test_ask_interruption_empty_reply_still_requests(monkeypatch):
@@ -283,8 +299,10 @@ def test_read_key_timeout_returns_none(monkeypatch, fake_os):
     assert _read_key(fake_os) is None
 
 
-def test_read_key_ctrl_c(fake_os):
-    assert _read_key(fake_os) == "ctrl-c"
+def test_read_key_ctrl_c_is_not_a_key_press(fake_os):
+    """A Ctrl-C byte never arrives as a key press (ISIG turns it into a signal)."""
+    fake_os._chunks = [b"\x03"]
+    assert _read_key(fake_os) is None
 
 
 def test_read_key_lone_esc(fake_os):
@@ -496,10 +514,10 @@ class _QuietThreadModule:
 # --- InterruptListener background thread -------------------------------------
 
 
-def test_listener_triggers_on_ctrl_c(monkeypatch):
-    """An armed listener picks up Ctrl-C and calls the trigger."""
+def test_listener_triggers_on_esc(monkeypatch):
+    """An armed listener picks up a lone ESC press and calls the trigger."""
     termios = FakeTermios()
-    raw = FakeRaw(chunks=[b"\x03"])
+    raw = FakeRaw(chunks=[b"\x1b"])
 
     class FakeOS:
         def read(self, fd, count):
@@ -536,7 +554,7 @@ def test_listener_triggers_on_ctrl_c(monkeypatch):
 
 def test_listener_ignores_keys_while_disarmed(monkeypatch):
     """A key pressed while the terminal is in cooked mode is not read."""
-    listener, _raw, triggered = quiet_listener(monkeypatch, chunks=(b"\x03",))
+    listener, _raw, triggered = quiet_listener(monkeypatch, chunks=(b"\x1b",))
     listener.start()
     # Not armed: the loop polls idly until the stop flag ends it.
     listener._stop.set()
@@ -585,7 +603,7 @@ def test_listener_loop_survives_read_errors(monkeypatch):
 def test_listener_triggers_repeatedly(monkeypatch):
     """After a trigger the listener keeps watching (re-arm by the run)."""
     termios = FakeTermios()
-    raw = FakeRaw(chunks=[b"\x03", b"\x03", b"\x03"])
+    raw = FakeRaw(chunks=[b"\x1b", b"\x1b", b"\x1b"])
     seen_reads = []
 
     class FakeOS:
@@ -627,7 +645,7 @@ def test_listener_triggers_repeatedly(monkeypatch):
 def test_listener_disarms_on_trigger(monkeypatch):
     """The trigger runs in cooked mode (the follow-up question works)."""
     termios = FakeTermios()
-    raw = FakeRaw(chunks=[b"\x03"])
+    raw = FakeRaw(chunks=[b"\x1b"])
     states = []
 
     class FakeOS:

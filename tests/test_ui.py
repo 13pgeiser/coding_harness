@@ -6,6 +6,7 @@ import time
 from rich.console import Console
 from rich.panel import Panel
 from rich.spinner import Spinner
+from rich.table import Table
 from rich.text import Text
 
 from coding_harness import ui
@@ -16,6 +17,27 @@ def make_console(height=25, width=80):
 
 
 # --- format_capped ----------------------------------------------------------
+
+
+def test_color_system_piped_stdout_stays_auto(monkeypatch):
+    """Off a terminal (piped stdout) rich's auto-detection is kept."""
+    monkeypatch.setattr(ui.sys.stdout, "isatty", lambda: False)
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    assert ui._color_system() == "auto"
+
+
+def test_color_system_terminal_forces_256(monkeypatch):
+    """On a terminal without COLORTERM at least 256 colors are forced."""
+    monkeypatch.setattr(ui.sys.stdout, "isatty", lambda: True)
+    monkeypatch.delenv("COLORTERM", raising=False)
+    assert ui._color_system() == "256"
+
+
+def test_color_system_terminal_with_colorterm_is_truecolor(monkeypatch):
+    """On a terminal advertising COLORTERM, truecolor is used."""
+    monkeypatch.setattr(ui.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setenv("COLORTERM", "TrueColor")
+    assert ui._color_system() == "truecolor"
 
 
 def test_format_capped_short_text_unchanged():
@@ -75,7 +97,9 @@ def test_render_diff_no_changes():
 def test_reasoning_panel_colors(monkeypatch):
     monkeypatch.setattr(ui, "CONSOLE", make_console())
     panel = ui.reasoning_panel("thinking...")
-    assert panel.border_style == "yellow"
+    # Truecolor hex, not the ANSI name: some terminals remap the basic
+    # "yellow" (color 3) to brown (e.g. Solarized palettes).
+    assert panel.border_style == "#ffff55"
     assert panel.renderable.style == "orange1"
     assert panel.renderable.plain == "thinking..."
 
@@ -179,27 +203,60 @@ def test_spinner_context_manager():
 
 
 def test_spinner_with_hint_shows_both_texts():
-    """The hint is rendered next to the elapsed time (yellow)."""
+    """The hint is rendered next to the elapsed time (in its own style)."""
     spinner = ui.ElapsedSpinner(
         "Waiting for model",
         console=make_console(),
         interval=0.01,
-        hint=lambda message: ui.interrupt_hint("Ctrl-C / ESC"),
+        hint=lambda message: ui.interrupt_hint("ESC"),
     )
     spinner.start()
     try:
         renderable = spinner._live._renderable
-        plain = renderable.text.plain
-        assert plain.startswith("Waiting for model (")
-        assert "Ctrl-C / ESC" in plain
-        assert "stop after this step" in plain
+        # The elapsed time and the hint are grid-table cells next to
+        # the spinner frame (see ElapsedSpinner._renderable); the hint
+        # text is also kept on the spinner for inspection.
+        assert isinstance(renderable.text, Table)
+        assert spinner.hint_text is not None
+        assert "ESC" in spinner.hint_text.plain
+        assert "stop after this step" in spinner.hint_text.plain
     finally:
         spinner.stop()
 
 
+def test_spinner_hint_keeps_its_markup_style():
+    """A markup hint (the yellow interruption notice) keeps its style."""
+    console = make_console()
+    spinner = ui.ElapsedSpinner(
+        "Waiting for model",
+        console=console,
+        interval=0.01,
+        hint=lambda message: ui.interrupt_hint("ESC"),
+    )
+    spinner._renderable()
+    styles = {span.style for span in spinner.hint_text.spans}
+    # Truecolor hex, not the ANSI name "yellow" (see interrupt_hint).
+    assert "#ffff55" in styles
+    # The markup was consumed: no tag leaks into the text.
+    assert "[#ffff55]" not in spinner.hint_text.plain
+
+
+def test_spinner_plain_hint_stays_yellow():
+    """A plain (non-markup) hint keeps the default yellow styling."""
+    spinner = ui.ElapsedSpinner(
+        "Waiting for model",
+        console=make_console(),
+        interval=0.01,
+        hint=lambda message: "plain hint",
+    )
+    spinner._renderable()
+    assert spinner.hint_text.plain == "plain hint"
+    assert spinner.hint_text.style == "#ffff55"
+
+
 def test_interrupt_hint_text():
-    hint = ui.interrupt_hint("Ctrl-C / ESC")
-    assert hint == "(Ctrl-C / ESC: stop after this step to add more context)"
+    hint = ui.interrupt_hint("ESC")
+    assert hint == "[#ffff55](ESC: stop after this step to add more context)[/]"
 
 
 # --- LiveUpdate -------------------------------------------------------------

@@ -312,6 +312,17 @@ def test_handle_command_unknown_reports_and_continues(monkeypatch, capsys):
     assert "Unknown command '/bogus'" in capsys.readouterr().out
 
 
+def test_handle_command_continue_is_a_noop(capsys):
+    """/continue only resumes after a mistaken ESC press: no run, no text."""
+    session, _ = make_session([])
+    assert session.handle_command("/continue") == ACTION_CONTINUE
+    assert session.handle_command("/continue", idle=True) == ACTION_CONTINUE
+    assert session.handle_command("/continue", idle=False) == ACTION_CONTINUE
+    # Nothing is shown and nothing is appended to the conversation.
+    assert capsys.readouterr().out == ""
+    assert session.messages == []
+
+
 def test_handle_command_compact_idle(monkeypatch, capsys):
     """At the idle prompt /compact only reports and stays idle."""
     session, _ = make_session([])

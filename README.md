@@ -102,6 +102,8 @@ Without `--exit` the agent stays in a loop and asks for a follow-up prompt
 The following slash commands are understood at the prompt:
 
 - `/exit` — leave the loop and quit.
+- `/continue` — resume the conversation after a mistaken ESC press
+  (a no-op: it only continues, with no extra context).
 - `/compact` — force a context compaction right now (the automatic
   compaction still triggers on its own).
 - `/init` — ask the model to refresh or create `AGENTS.md` right away:
@@ -128,12 +130,15 @@ Ctrl-D / Ctrl-C also exit.
 ### Interrupting a run
 
 While a run waits for the model or executes tools it can be interrupted
-with **Ctrl-C or ESC**. The key press is queued, not acted on immediately:
-the current step still runs to completion, and the run stops at the next
-safe point. On an interactive terminal the harness then asks for the extra
-context (an empty reply is fine); the queued message is appended to the
-conversation and the agent continues right away. Slash commands work at
-this prompt too.
+with **ESC**. The key press is queued, not acted on immediately: the
+current step still runs to completion, and the run stops at the next
+safe point. On an interactive terminal the harness then asks for the
+extra context (an empty reply is fine; `/continue` at the prompt then
+resumes the agent with no extra text); the queued message is appended to
+the conversation and the agent continues right away. Slash commands work
+at this prompt too. **Ctrl-C** instead just stops the running tool: it
+is left to the terminal, so the keyboard interrupt it raises is handled
+by the normal input prompts (the run itself is not queued).
 
 ## Makefile targets
 

@@ -1,4 +1,4 @@
-"""Pty smoke test: Ctrl-C during a mocked run must queue an interrupt,
+"""Pty smoke test: ESC during a mocked run must queue an interrupt,
 not kill the process with SIGINT. Run: python tests/pty_smoke_test.py
 """
 
@@ -52,7 +52,7 @@ def main():
     try:
         name, _ = read_until(master, {"spinner": r"Waiting for model"})
         assert name == "spinner", "spinner never appeared"
-        os.write(master, b"\x03")  # Ctrl-C mid-stream
+        os.write(master, b"\x1b")  # ESC mid-stream
 
         # The run must NOT die: the listener asks for the follow-up
         # context (input()), then the step finishes and the run stops.
@@ -60,7 +60,7 @@ def main():
             master,
             {
                 "context": r"interrupt \(add context or /command, empty line to finish\)",
-                "died": r"KeyboardInterrupt|Traceback",
+                "died": r"Traceback",
             },
             timeout=20.0,
         )
@@ -73,7 +73,7 @@ def main():
             master,
             {
                 "stopped": r"Stopped after this step",
-                "died": r"KeyboardInterrupt|Traceback",
+                "died": r"Traceback",
             },
             timeout=20.0,
         )

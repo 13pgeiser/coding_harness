@@ -1,11 +1,13 @@
 """Pty smoke-test driver: run main() with a mocked, slow-streaming client.
 
 Used by tests/pty_smoke_test.py: the model stream is slow enough to press
-Ctrl-C mid-stream; the run must survive (queue the interrupt, stop after
-the step) instead of dying with a KeyboardInterrupt.
+ESC mid-stream; the run must survive (queue the interrupt, stop after
+the step) instead of dying.
 """
 
+import os
 import sys
+import tempfile
 import time
 import types
 from types import SimpleNamespace
@@ -53,4 +55,5 @@ def main():
 
 if __name__ == "__main__":
     sys.argv = ["coding_harness", "--model", "m", "--prompt", "hello"]
+    os.chdir(tempfile.mkdtemp())
     main()

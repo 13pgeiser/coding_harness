@@ -8,6 +8,7 @@ import openai
 from openai import OpenAI
 
 from coding_harness import guard as guard_module
+from coding_harness import interrupt as interrupt_module
 from coding_harness import prompt as prompt_module
 from coding_harness import tools as tools_module
 from coding_harness import ui
@@ -57,6 +58,13 @@ SESSION_FILE = ".coding_harness_session.jsonl"
 # Pause (seconds) after the "not inside a Docker container" warning banner,
 # so the red warning is actually noticeable before the run starts.
 DOCKER_WARNING_DELAY = 3.0
+# Shown when a queued interrupt press stopped the run after its step.
+# It is never displayed in the non-interactive mode (--exit): there is
+# no user to give more context to.
+STOPPED_MESSAGE = (
+    "[yellow]Stopped after this step. "
+    "Enter follow-up text, a /command or /continue to resume.[/yellow]"
+)
 
 
 # 3. Streaming and tool execution
@@ -114,6 +122,9 @@ def _stream_completion(
     interrupted = False
     press_reported = False
 
+    # The interruption hint is shown while the run can be stopped (an
+    # interactive session on a terminal): the listener only reads keys
+    # from a tty, so a press can only ever arrive there.
     hint = (
         (lambda message: ui.interrupt_hint(key_hint()))
         if interrupt is not None and key_hint() is not None
@@ -138,9 +149,13 @@ def _stream_completion(
                 # live output).
                 interrupted = True
                 press_reported = True
-                ui.CONSOLE.print(
-                    "[yellow]Interrupt queued: the run stops after this step.[/yellow]"
-                )
+                # Only in the interactive mode: with --exit (or a piped
+                # stdin) there is nobody to give more context to.
+                if interrupt_module.session_interactive():
+                    ui.CONSOLE.print(
+                        "[yellow]Interrupt queued: the run stops after "
+                        "this step.[/yellow]"
+                    )
                 if on_interrupt is not None:
                     on_interrupt()
             if chunk.usage is not None:
@@ -202,6 +217,18 @@ def _trigger_interrupt(request: InterruptRequest) -> None:
     request.request("")
 
 
+def _show_stopped_message() -> None:
+    """Note the run stopped after the step; interactive sessions only.
+
+    The follow-up loop resumes the conversation with the queued message
+    (or ``/continue`` when the press carried no text); in the
+    non-interactive mode (--exit) nothing is shown - there is nobody to
+    give more context to.
+    """
+    if interrupt_module.session_interactive():
+        ui.CONSOLE.print(STOPPED_MESSAGE)
+
+
 def _run_tool_call(
     tool_call: dict,
     messages: list,
@@ -255,10 +282,13 @@ def _run_tool_call(
             # An interrupt was queued during an earlier tool of this
             # step: the step stops here (before starting the next tool),
             # so the queued follow-up can continue the conversation.
-            ui.CONSOLE.print(
-                "[yellow]Interrupt queued: the step stops here; the "
-                "queued message continues the conversation.[/yellow]"
-            )
+            # Only in the interactive mode (no press message with
+            # --exit): the listener only reads keys from a tty.
+            if interrupt_module.session_interactive():
+                ui.CONSOLE.print(
+                    "[yellow]Interrupt queued: the step stops here; the "
+                    "queued message continues the conversation.[/yellow]"
+                )
             if on_interrupt is not None:
                 on_interrupt()
             return None
@@ -386,10 +416,11 @@ def _ask_pending_context(interrupt: InterruptRequest | None) -> None:
 
     Called at the next safe point after a press (between steps): with a
     usable terminal the extra context is asked right there (an empty
-    reply is fine - the press then only stops the run); without a
-    terminal (a piped stdin) the request stays queued silently. The
-    slash commands work here too (``/compact``, ``/exit``): they are
-    handled by the caller and never delivered to the model.
+    reply is fine - ``/continue`` at the prompt then resumes the agent
+    with no extra text); without a terminal (a piped stdin or --exit)
+    the request stays queued silently. The slash commands work here too
+    (``/compact``, ``/exit``, ``/continue``): they are handled by the
+    caller and never delivered to the model.
     """
     # Only a press that has not been answered yet needs the prompt; a
     # run without a press (or an already-answered one) stays silent.
@@ -573,12 +604,9 @@ def run_agent(
                     # An interrupt was queued during this text-only step:
                     # ask for the follow-up context now (the safe point
                     # between steps), then stop the run here so the queued
-                    # message can continue the conversation.
+                    # message (or /continue) can continue the conversation.
                     _ask_pending_context(interrupt)
-                    ui.CONSOLE.print(
-                        "[yellow]Stopped after this step; the queued message "
-                        "continues the conversation.[/yellow]"
-                    )
+                    _show_stopped_message()
                     return
                 if loop_guard is not None and loop_guard.reflection_required():
                     # The text-only reflection arrived: editing is allowed
@@ -610,6 +638,9 @@ def run_agent(
                 if action is not None:
                     actions.append(action)
                 if interrupt is not None and interrupt.pending:
+                    # A queued press stops the step at this tool
+                    # boundary: remember it and stop after the last
+                    # tool result was fed back (the safe point).
                     interrupted = True
                     break
             if actions and not cancelled:
@@ -626,10 +657,7 @@ def run_agent(
             # (the safe point) and the run stops here - the queued
             # follow-up (if any) continues the conversation.
             _ask_pending_context(interrupt)
-            ui.CONSOLE.print(
-                "[yellow]Stopped after this step; the queued message "
-                "continues the conversation.[/yellow]"
-            )
+            _show_stopped_message()
             return
 
         if cancelled:
@@ -968,6 +996,9 @@ def main() -> None:
     # The question tool is offered only when the session can interact
     # with the user: not with --exit and not without a tty.
     interactive = not args.exit and tools_module.interactive_available()
+    # The press/stopped notices are shown only in this interactive mode;
+    # the gate lives on the interrupt module (the run reads it).
+    interrupt_module.set_interactive(interactive)
     # One listener serves the whole session. It is armed (cbreak mode on,
     # on this thread - a background setup would race against the first
     # key press and SIGINT-abort the run) around every phase where an
@@ -1222,7 +1253,7 @@ def main() -> None:
     # the session right here, without ever showing the idle prompt.
     exit_requested = False
     while not args.exit and interrupt.requested:
-        # The run was interrupted (Ctrl-C / ESC): continue the
+        # The run was interrupted (an ESC press): continue the
         # conversation with the queued message right away - the command
         # case sets exit_requested, and the consumed press ends this
         # loop on its own.

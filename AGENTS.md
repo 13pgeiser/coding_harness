@@ -81,30 +81,35 @@ The terminal UI is built with `rich` (see `coding_harness/ui.py`):
 ## Interrupting a run to give more context
 
 While a run waits for the model or executes tools it can be interrupted
-with **Ctrl-C or ESC** (see `coding_harness/interrupt.py`):
+with **ESC** (see `coding_harness/interrupt.py`):
 
 - The key press is **queued**, not acted on immediately: the current step
   still runs to completion (its reply is kept), and the run stops at the
   next safe point — between steps or between tool calls. The spinner shows
   the interrupt keys next to the elapsed time.
 - On an interactive terminal the harness then asks for the extra context
-  (an empty reply is fine); the queued message is appended to the
+  (an empty reply is fine — `/continue` at the prompt resumes the agent
+  with no extra text); the queued message is appended to the
   conversation and the agent continues right away — the same way a
   follow-up prompt continues it. A press without a terminal (piped stdin)
   just stops the run after the current step.
-- Slash commands work at this prompt too: `/compact`, `/init`, `/exit`
-  and unknown commands are handled right there (like at the `> ` prompt)
+- **Ctrl-C** instead just stops the running tool: ISIG stays on, so the
+  Ctrl-C raises a KeyboardInterrupt that the normal `input()` prompts
+  handle (the run itself is not queued).
+- Slash commands work at this prompt too: `/compact`, `/init`, `/exit`,
+  `/continue` (a no-op: it only resumes after a mistaken ESC press) and
+  unknown commands are handled right there (like at the `> ` prompt)
   instead of being delivered to the model — e.g. `/compact` typed at the
   interrupt prompt forces a compaction immediately and the agent
   continues right after it (the loops keep going without an idle prompt;
   no `/continue` needed); `/init` continues the agent with the
   AGENTS.md refresh prompt right away.
-- The key listener puts the terminal into cbreak mode with **ISIG off**
-  (so Ctrl-C arrives as a key press instead of a SIGINT) and is armed
-  **synchronously on the main thread** around every phase where an
-  interrupt is possible — a background setup would race against the first
-  key press and abort the run with a KeyboardInterrupt. It is disarmed
-  whenever the terminal is needed normally (`input()` prompts, exit).
+- The key listener puts the terminal into cbreak mode (no line
+  buffering, no echo; **ISIG stays on** — only a lone ESC is read as a
+  key press) and is armed **synchronously on the main thread** around
+  every phase where an interrupt is possible — a background setup would
+  race against the first key press. It is disarmed whenever the terminal
+  is needed normally (`input()` prompts, exit).
 
 ## Client-side context compaction
 
@@ -156,7 +161,7 @@ the token budget (`coding_harness/compaction.py`):
   harness restarts "fresh".
 - **Manual compaction** (`/compact`): the user can force a compaction at
   any point with the `/compact` command — at the `> ` follow-up prompt or
-  at the interruption prompt (the "add context" prompt after a Ctrl-C/ESC
+  at the interruption prompt (the "add context" prompt after an ESC
   press, where it also continues the agent right away).
   `Compactor.force_compact()` bypasses the budget check and compacts the
   history immediately (same protected context, same safety guarantees: if
