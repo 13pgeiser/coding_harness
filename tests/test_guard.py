@@ -304,15 +304,73 @@ def test_near_repeat_blocked_for_long_similar_commands():
     warning = g.check("run_shell", args_b)
     assert warning is not None
     assert warning.kind == "warning"
+    assert "near-identical command" in warning.message
     assert warning.prune is False
     g.record_result("run_shell", args_b, "ok")
-    # Second offense: blocked, and stale tool outputs are pruned.
+    # Second offense (the *same* command again): blocked by the exact-
+    # repeat detector (the warned key was promoted to 1), and stale tool
+    # outputs are pruned.
     blocked = g.check("run_shell", args_b)
     assert blocked is not None
     assert blocked.kind == "repeat"
     assert blocked.tool_name == "run_shell"
     assert blocked.prune is True
     assert "different approach" in blocked.message
+
+
+def test_morphing_command_loop_is_blocked():
+    """Regression for the TASK.md incident: the model re-ran a long command
+    with a tweaked echo counter (END49, END50, END51, ...), so every call
+    had its own action key. Tagging the offense on the warned call's key
+    could never block it (the warned key is never repeated exactly): the
+    loop must be blocked via the dedicated near-duplicate counter."""
+
+    # The commands mimic the incident: long greps with a tweaked echo
+    # counter, above the NEAR_REPEAT_MIN_LENGTH floor.
+    def morphing_args(n: int) -> str:
+        return json.dumps(
+            {
+                "command": (
+                    'cd /proj && grep -n "TU_ATTR_WEAK" tinyusb/src/class/hid/'
+                    'hid_device.c | grep "descriptor_report_cb\\|get_report_cb" | '
+                    'head -4; grep -n "TU_ATTR_WEAK" tinyusb/src/device/usbd.c | '
+                    'grep "descriptor_device_cb\\|descriptor_configuration_cb" | '
+                    f"head -4; echo END{n}"
+                )
+            }
+        )
+
+    g = make_guard()
+    kinds = []
+    for n in range(49, 62):
+        args = morphing_args(n)
+        assert len(args) >= guard.NEAR_REPEAT_MIN_LENGTH
+        action = g.check("run_shell", args)
+        kinds.append(action.kind if action else "-")
+        if action is None or action.kind == "warning":
+            g.record_result("run_shell", args, f"END{n}")
+    # The loop is broken right away: the first variation is a soft warning,
+    # the second is blocked (no more near-duplicates are checked once the
+    # call is blocked).
+    assert kinds == ["-", "warning"] + ["repeat"] * 11
+
+
+def test_near_repeat_warning_then_blocked_even_when_exact_call_differs():
+    """The warned call is a distinct long command; the block on the second
+    offense must fire even though the warned key itself never repeats."""
+    g = make_guard()
+    args_a = near_repeat_args("0x2E")
+    args_b = near_repeat_args("0x2F")
+    args_c = near_repeat_args("0x30")
+    g.record_result("run_shell", args_a, "ok")
+    assert g.check("run_shell", args_b).kind == "warning"
+    g.record_result("run_shell", args_b, "ok")
+    # args_c is another variation, not an exact repeat of args_b: the
+    # block must still fire via the near-duplicate counter.
+    blocked = g.check("run_shell", args_c)
+    assert blocked is not None
+    assert blocked.kind == "repeat"
+    assert blocked.prune is True
 
 
 def test_near_repeat_ignores_short_commands():
@@ -385,13 +443,16 @@ def test_near_repeat_cleared_by_a_file_change():
     args_a = near_repeat_args("0x2E")
     g.record_result("run_shell", args_a, "ok")
     assert g.check("run_shell", near_repeat_args("0x2F")).kind == "warning"
+    assert g._near_count == 1
     # The fix: edit the file, so its hash really changes (the snapshot passed
     # to record_result is the pre-call state; the guard hashes the file now).
     edit_args = json.dumps({"path": "f.txt", "old_str": "a", "new_str": "b"})
     STATES["f.txt"] = "h2"
     g.record_result("edit_file", edit_args, "ok", {"f.txt": "h1"})
-    # The file really changed (a fix): the shell window is cleared and the
-    # near-identical rerun after the fix is completely free.
+    # The file really changed (a fix): the shell window is cleared, the
+    # near-duplicate offense counter is reset, and the near-identical rerun
+    # after the fix is completely free.
+    assert g._near_count == 0
     assert g.check("run_shell", near_repeat_args("0x2F")) is None
     assert g.check("run_shell", near_repeat_args("0x2F")) is None
 
@@ -400,7 +461,11 @@ def test_near_repeat_cleared_by_reset():
     g = make_guard()
     args_a = near_repeat_args("0x2E")
     g.record_result("run_shell", args_a, "ok")
+    # A near-duplicate offense is remembered ...
+    assert g.check("run_shell", near_repeat_args("0x2F")).kind == "warning"
+    assert g._near_count == 1
     g.reset()
+    assert g._near_count == 0
     assert g.check("run_shell", near_repeat_args("0x2F")) is None
     assert not g._shell_args
 

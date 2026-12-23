@@ -17,7 +17,11 @@ Four detectors watch the tool calls of a run:
   tool call: a long ``run_shell`` command that is almost identical
   (>= ``NEAR_REPEAT_RATIO``) to one in the recent window catches loops
   where the model keeps tweaking the same script instead of changing
-  strategy. Only the *command part* of the arguments is compared.
+  strategy. Only the *command part* of the arguments is compared. The
+  first near-duplicate is a soft warning, the second is blocked — even
+  when every command is tweaked differently (a *morphing* loop, where
+  the per-key tag could never fire because the warned key is never
+  repeated exactly), via the dedicated ``_near_count`` offense counter.
 * :class:`LoopGuard` (oscillation check) — warns about a cycle of file
   states (A -> B -> A) for file-modifying tools, but only when other
   actions happened in between (a plain undo is legitimate).
@@ -94,6 +98,11 @@ _EDIT_INTERVENTION = (
     "You have already tried this exact {kind} and it resulted in the same "
     "error. Stop and try a completely different approach, or ask the user "
     "for help."
+)
+_NEAR_REPEAT_INTERVENTION = (
+    "Your recent commands are near-identical variations of the same "
+    "approach and you made no progress with them - this is a loop. Stop "
+    "and try a completely different approach, or ask the user for help."
 )
 _WARNING_INTERVENTION = (
     "This looks like a loop: you repeated {what} without making progress "
@@ -229,9 +238,13 @@ class LoopGuard:
         # anyway), 1 = the next repeat is blocked. Blocked calls never reach
         # record_result, so the counter only advances on a *new* repeat.
         self._repeat_counts: dict[str, int] = {}
-        # The near-duplicate detector shares one offense counter per model
-        # (one script, one loop), tracked separately so an exact-repeat
-        # warning does not clear it.
+        # Offense counter of the near-duplicate detector (one script, one
+        # loop): the first near-identical command is a soft warning, the
+        # second is blocked - even when every command is tweaked
+        # differently (a morphing loop), where the per-key tag could never
+        # fire because the warned key is never repeated exactly. Tracked
+        # separately so an exact-repeat warning does not clear it; a file
+        # change (a real fix) or a compaction resets it.
         self._near_count = 0
         # Index (into self._actions) of the last recorded file-modifying
         # call: an edit to the same file as the *immediately preceding*
@@ -457,12 +470,26 @@ class LoopGuard:
                     ).ratio()
                     >= NEAR_REPEAT_RATIO
                 ):
+                    # One script, one loop: the near-duplicate detector has
+                    # its own offense counter (_near_count), because a
+                    # *morphing* loop - every command tweaked differently,
+                    # so every key is new - never repeats the warned key
+                    # exactly and the per-key tag alone could never block
+                    # it. The first near-identical command is a soft
+                    # warning (the call runs); the second is blocked.
+                    if self._near_count >= 1:
+                        return LoopAction(
+                            "repeat",
+                            _NEAR_REPEAT_INTERVENTION,
+                            tool_name=name,
+                            prune=True,
+                        )
                     # First offense: warn softly and mark the offense on the
-                    # warned call's key (offense 0). The warned call runs, so
-                    # record_result promotes that key to 1, and the exact-
-                    # repeat detector blocks the *next* repeat (P5). One
-                    # script, one loop: the near-duplicate detector shares
-                    # the offense counter with the exact detector.
+                    # warned call's key (offense 0), so an *exact* repeat of
+                    # the warned command is blocked by the exact detector
+                    # as well (P5). The warned call runs, and record_result
+                    # promotes that key to 1.
+                    self._near_count = 1
                     self._repeat_counts[key] = 0
                     return LoopAction(
                         "warning",

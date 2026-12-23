@@ -174,8 +174,11 @@ make run ARGS="--base-url http://localhost:8080/v1"
   no edit) between the calls, so legitimate run → fix → rerun cycles,
   re-reading files after an external change and short command variations
   are never blocked. The first offense of any kind is a soft warning (the
-  call still runs); only a confirmed repeat is blocked and pruned. The
-  file-modifying tools are temporarily disabled (and a text-only reflection
+  call still runs); only a confirmed repeat is blocked and pruned. Near-
+  duplicate shell commands also cover *morphing* loops (every command
+  tweaked differently, e.g. a growing echo counter): the first
+  near-identical command warns, the second is blocked. The file-modifying
+  tools are temporarily disabled (and a text-only reflection
   is required) if the model keeps looping. The tuning knobs can be
   overridden via environment variables:
 

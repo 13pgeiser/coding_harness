@@ -227,13 +227,19 @@ The harness acts as a referee for the model (see `coding_harness/guard.py`):
   model is told to try a different approach.
 - **Near-duplicate command detection**: the same exact-hash check misses
   loops where the model re-runs a long script with only a one-token tweak
-  (e.g. the same debug heredoc with a bumped constant, over and over). For
+  (e.g. the same debug heredoc with a bumped constant, over and over), or
+  where every call is tweaked differently so no hash ever repeats (a
+  *morphing* loop, e.g. a growing `echo END<N>` counter). For
   `run_shell`, the arguments of the recent commands in the window are also
-  compared with `difflib.SequenceMatcher`: a new command that is at least
-  `NEAR_REPEAT_RATIO` (0.85) similar to one of them is blocked as a `repeat`
-  too — but only when both are at least `NEAR_REPEAT_MIN_LENGTH` (200)
-  characters long, so short legitimate variations ("make check" vs
-  "make release") stay free.
+  compared with `difflib.SequenceMatcher`: the first command at least
+  `NEAR_REPEAT_RATIO` (0.85) similar to one of them (both at least
+  `NEAR_REPEAT_MIN_LENGTH` = 200 characters long, so short legitimate
+  variations like "make check" vs "make release" stay free) is a soft
+  warning; the **second** one is blocked as a `repeat` — tracked by a
+  dedicated offense counter (`_near_count`), because the per-key tag alone
+  could never block a morphing loop (the warned key is never repeated
+  exactly). A file change (a real fix) or a compaction resets the counter,
+  so the run -> fix -> rerun cycle stays free.
 - **State oscillation detection**: for file-modifying tools, the file's
   hash is snapshotted before every call. If the same file flips back to an
   older state (A -> B -> A), the cycle is flagged.
