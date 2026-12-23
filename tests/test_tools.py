@@ -9,6 +9,7 @@ import pytest
 from rich.panel import Panel
 
 import coding_harness.tools as tools_module
+from coding_harness import prompt as prompt_module
 from coding_harness.tokens import count_tokens
 from coding_harness.tools import (
     _cap_content,
@@ -694,14 +695,15 @@ def test_tool_question_requires_question():
 
 
 def test_tool_question_on_interrupt_before_input(monkeypatch):
-    """The interrupt hook fires before every input() attempt."""
+    """The interrupt hook fires before the answer prompt is shown."""
     _answer_iter(monkeypatch, ["a", "b", ""])
     calls: list = []
     tools_module._tool_question(
         {"question": "Which branch?"}, on_interrupt=lambda: calls.append("tick")
     )
-    # Once per input() attempt: "a", "b" and the terminating empty line.
-    assert calls == ["tick", "tick", "tick"]
+    # Once, before the prompt appears (the read itself goes through the
+    # unified prompt layer, which does not re-arm per line).
+    assert calls == ["tick"]
 
 
 def test_tool_question_deadline_closes_blocking_prompt(monkeypatch):
@@ -763,11 +765,11 @@ def test_tool_question_deadline_watchdog_fallback(monkeypatch):
         return True
 
     monkeypatch.setattr("builtins.input", fake_input)
-    monkeypatch.setattr(tools_module, "_inject_keyboard_interrupt", fake_inject)
+    monkeypatch.setattr(prompt_module, "inject_keyboard_interrupt", fake_inject)
     # Force the fallback path: the signal setup fails (as off the main
     # thread it would).
     monkeypatch.setattr(
-        tools_module.signal, "signal", mock.Mock(side_effect=ValueError("main thread"))
+        prompt_module.signal, "signal", mock.Mock(side_effect=ValueError("main thread"))
     )
     result: list = []
     worker_idents: list = []
@@ -808,12 +810,12 @@ def test_inject_keyboard_interrupt(monkeypatch):
         ctypes.pythonapi, "PyThreadState_SetAsyncExc", fake_set_async_exc
     )
     # One thread state set: injected.
-    assert tools_module._inject_keyboard_interrupt(123) is True
+    assert prompt_module.inject_keyboard_interrupt(123) is True
     assert calls[-1][1].value is KeyboardInterrupt
     # Unknown thread: nothing injected.
-    assert tools_module._inject_keyboard_interrupt(456) is False
+    assert prompt_module.inject_keyboard_interrupt(456) is False
     # More than one set (should not happen): the partial set is undone.
-    assert tools_module._inject_keyboard_interrupt(789) is True
+    assert prompt_module.inject_keyboard_interrupt(789) is True
     assert undone == [789]
     assert calls[-1][1] is None
     # A broken API: the injection fails softly.
@@ -822,7 +824,7 @@ def test_inject_keyboard_interrupt(monkeypatch):
         "PyThreadState_SetAsyncExc",
         mock.Mock(side_effect=OSError("nope")),
     )
-    assert tools_module._inject_keyboard_interrupt(1) is False
+    assert prompt_module.inject_keyboard_interrupt(1) is False
 
 
 def test_execute_tool_non_input_tool_with_hooks(monkeypatch):
@@ -865,17 +867,17 @@ def test_tool_question_deadline_fired_watchdog_join(monkeypatch):
             time.sleep(0.02)
         return "late"
 
-    real_inject = tools_module._inject_keyboard_interrupt
+    real_inject = prompt_module.inject_keyboard_interrupt
 
     def fake_inject(thread_id):
         fired.set()
         return real_inject(thread_id)
 
     monkeypatch.setattr("builtins.input", fake_input)
-    monkeypatch.setattr(tools_module, "_inject_keyboard_interrupt", fake_inject)
+    monkeypatch.setattr(prompt_module, "inject_keyboard_interrupt", fake_inject)
     monkeypatch.setattr(threading, "Thread", SpyThread)
     monkeypatch.setattr(
-        tools_module.signal, "signal", mock.Mock(side_effect=ValueError("main thread"))
+        prompt_module.signal, "signal", mock.Mock(side_effect=ValueError("main thread"))
     )
     out = tools_module._tool_question(
         {"question": "Which branch?"}, deadline=time.monotonic() + 0.2
@@ -920,7 +922,7 @@ def test_tool_question_deadline_watchdog_cancelled_join(monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
     monkeypatch.setattr(threading, "Thread", SpyThread)
     monkeypatch.setattr(
-        tools_module.signal, "signal", mock.Mock(side_effect=ValueError("main thread"))
+        prompt_module.signal, "signal", mock.Mock(side_effect=ValueError("main thread"))
     )
     out = tools_module._tool_question(
         {"question": "Which branch?"}, deadline=time.monotonic() + 30
@@ -941,7 +943,7 @@ def test_execute_tool_question_with_interrupt_only(monkeypatch):
         on_interrupt=lambda: calls.append("i"),
     )
     assert out.content == "master"
-    assert calls == ["i", "i"]
+    assert calls == ["i"]  # once, before the answer prompt is shown
 
 
 def test_execute_tool_question_hooks(monkeypatch):
@@ -955,11 +957,11 @@ def test_execute_tool_question_hooks(monkeypatch):
         deadline=time.monotonic() + 30,
     )
     assert out.content == "master"
-    assert calls == ["i", "i"]  # once per input() attempt
+    assert calls == ["i"]  # once, before the answer prompt is shown
     # A non-interactive tool runs without the hooks (they are never passed).
     out = execute_tool("read_file", {"path": __file__})
     assert out.content
-    assert calls == ["i", "i"]
+    assert calls == ["i"]
 
 
 def test_execute_tool_question(monkeypatch):

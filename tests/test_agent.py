@@ -3027,45 +3027,52 @@ def test_trigger_interrupt_queues_the_press():
     assert not request.requested
 
 
+def _followup_session(monkeypatch, inputs=()):
+    """A PromptSession whose reads come from ``inputs`` (the test helper)."""
+    from coding_harness.prompt import PromptSession
+
+    answers = iter(inputs)
+
+    def fake_input(prompt=""):
+        nxt = next(answers)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    return PromptSession([], None)
+
+
 def test_ask_followup_returns_typed_prompt(monkeypatch):
     """The plain prompt keeps working (no interrupt arrives)."""
     from coding_harness import main as main_module
 
-    monkeypatch.setattr("builtins.input", lambda prompt="": "hello there")
-    assert main_module._ask_followup() == "hello there"
+    session = _followup_session(monkeypatch, ["hello there"])
+    assert main_module._ask_followup(session) == "hello there"
 
 
 def test_ask_followup_keyboard_interrupt_ends_wait(monkeypatch):
     """Ctrl-C while the prompt is shown ends the wait."""
     from coding_harness import main as main_module
 
-    def fake_input(prompt=""):
-        raise KeyboardInterrupt()
-
-    monkeypatch.setattr("builtins.input", fake_input)
-    assert main_module._ask_followup() is None
+    session = _followup_session(monkeypatch, [KeyboardInterrupt()])
+    assert main_module._ask_followup(session) is None
 
 
 def test_ask_followup_eof_returns_none(monkeypatch):
     """A closed stdin ends the wait with None."""
     from coding_harness import main as main_module
 
-    def fake_input(prompt=""):
-        raise EOFError("stdin closed")
-
-    monkeypatch.setattr("builtins.input", fake_input)
-    assert main_module._ask_followup() is None
+    session = _followup_session(monkeypatch, [EOFError("stdin closed")])
+    assert main_module._ask_followup(session) is None
 
 
 def test_ask_followup_oserror_ends_wait(monkeypatch):
     """A closed stdin (OSError) ends the wait."""
     from coding_harness import main as main_module
 
-    def fake_input(prompt=""):
-        raise OSError("stdin closed")
-
-    monkeypatch.setattr("builtins.input", fake_input)
-    assert main_module._ask_followup() is None
+    session = _followup_session(monkeypatch, [OSError("stdin closed")])
+    assert main_module._ask_followup(session) is None
 
 
 # --- interruption wiring in main (run_agent / _ask_followup / main) ---------

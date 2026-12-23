@@ -268,11 +268,33 @@ The agent (see `coding_harness/tools.py`) can use these tools:
 ## AGENTS.md refresh command
 
 `/init` (at the `> ` follow-up prompt or at the interruption prompt)
-appends the `INIT_PROMPT` user message (`coding_harness/main.py`) asking
-the model to refresh or create `AGENTS.md` right away — investigate the
-repo, extract high-signal facts, ask the user (via the `question` tool)
-only about what the repo cannot answer — and then continues the agent.
-Like `/compact`, it returns `"continue-run"` (no idle prompt in between).
+appends the `INIT_PROMPT` user message (`coding_harness/prompt.py`,
+re-exported by `main.py`) asking the model to refresh or create
+`AGENTS.md` right away — investigate the repo, extract high-signal
+facts, ask the user (via the `question` tool) only about what the repo
+cannot answer — and then continues the agent. Like `/compact`, it
+returns `"continue-run"` (no idle prompt in between).
+
+## Unified prompt handling
+
+The user input of an interactive session (no `--exit`) is centralized
+in `coding_harness/prompt.py`:
+
+- `PromptSession` reads every prompt — the initial `prompt:` prompt, the
+  idle `> ` prompt and the follow-up context of a queued interrupt
+  press — and delivers the typed follow-up messages (and `/init`'s
+  appended prompt) to the conversation (logging them to the session
+  file). `decode_command` + `handle_command` do the command decoding
+  (`/exit`, `/compact`, `/init`) and report the next action
+  (`"exit"` / `"continue"` / `"continue-run"` / regular text).
+- The prompts are only used in interactive mode; `main.py` keeps thin
+  wrappers (`_ask_prompt`, `_ask_followup`, `_run_command`) for the
+  established call sites.
+- No spinner is shown while a prompt is up (it would fight the echoed
+  typing); the step timeout keeps running in the background — the
+  question tool's blocking answer read is closed by the deadline
+  machinery in `prompt.py` (`read_lines_until_blank` with a `deadline`,
+  SIGALRM with a watchdog-thread fallback).
 
 The command line parameters (via `make run` / `python -m coding_harness`)
 are documented for the end user in `README.md` (see "Command line

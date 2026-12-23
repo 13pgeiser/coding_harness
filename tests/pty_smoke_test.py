@@ -59,7 +59,7 @@ def main():
         name, buf = read_until(
             master,
             {
-                "context": r"extra context",
+                "context": r"interrupt \(add context or /command, empty line to finish\)",
                 "died": r"KeyboardInterrupt|Traceback",
             },
             timeout=20.0,

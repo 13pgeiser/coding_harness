@@ -6,21 +6,22 @@ Six tools can be offered to the model (see :data:`tools`): ``run_shell``,
 from the advertised list when the run is non-interactive (``--exit`` or
 no tty), see :func:`advertised_tools`. Every tool maps its arguments to
 a :class:`coding_harness.ui.ToolOutput`: ``content`` is fed back to the
-model, ``display`` is the rich renderable shown to the human.
+model, ``display`` is the rich renderable shown to the human. The
+question's answer prompt reads through the unified prompt layer
+(:mod:`coding_harness.prompt`), so the step deadline keeps running in
+the background while the question waits for an answer.
 """
 
-import ctypes
 import json
 import os
 import select
 import signal
 import subprocess
 import sys
-import threading
-import time
 from typing import Any
 
 from coding_harness import guard as guard_module
+from coding_harness import prompt as prompt_module
 from coding_harness import ui
 from coding_harness.atomic import write_atomic
 from coding_harness.tokens import cap_tokens
@@ -444,89 +445,6 @@ def _tool_multi_edit(args: dict) -> ui.ToolOutput:
     )
 
 
-def _inject_keyboard_interrupt(thread_id: int) -> bool:
-    """Raise ``KeyboardInterrupt`` into thread ``thread_id`` (best effort).
-
-    Used to close a blocking prompt when no signal is available: an
-    exception raised in another thread only kills that thread, so the
-    injection goes through the CPython async-exception API instead. It
-    fires at the next bytecode boundary of the target thread. Returns
-    True when the exception was injected.
-    """
-    try:
-        count = ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            ctypes.c_long(thread_id), ctypes.py_object(KeyboardInterrupt)
-        )
-    except (OSError, AttributeError):
-        return False
-    if count == 0:
-        return False
-    if count > 1:
-        # Should not happen (one thread id), but undo the partial set.
-        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_long(thread_id), None)
-    return True
-
-
-def _raise_on_alarm(signum, frame):
-    """The SIGALRM handler: close a blocking prompt like a Ctrl-C."""
-    raise KeyboardInterrupt
-
-
-def _read_answer_line(prompt: str, deadline: float | None = None) -> str:
-    """Read one answer line, cancelled at ``deadline``.
-
-    The deadline runs in the background: a SIGALRM timer (interrupting
-    the blocking ``input()`` via EINTR) closes the prompt with a
-    ``KeyboardInterrupt`` when it passes - the question then ends like an
-    empty one. Where no signal is available (a non-main thread, Windows),
-    a watchdog thread injects the ``KeyboardInterrupt`` into the reading
-    thread instead (best effort: it fires at its next bytecode boundary).
-    """
-    if deadline is None:
-        return input(prompt)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise KeyboardInterrupt
-    try:
-        old_handler = signal.signal(signal.SIGALRM, _raise_on_alarm)
-    except (ValueError, OSError, AttributeError):
-        old_handler = None  # not the main thread (or no SIGALRM): fall back
-    if old_handler is not None:
-        try:
-            signal.setitimer(signal.ITIMER_REAL, remaining)
-            return input(prompt)
-        finally:
-            # ITIMER_REAL is one-shot, so cancel-then-restore is safe even
-            # if the alarm fired in between.
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, old_handler)
-    # Fallback: a watchdog thread injects the KeyboardInterrupt into the
-    # reading thread when the deadline passes. The timer is cancelled as
-    # soon as the read ends, so the join below never waits for nothing.
-    stopped = threading.Event()
-    fired = threading.Event()
-    target = threading.get_ident()
-
-    def _watch():
-        if stopped.wait(timeout=remaining):
-            return
-        fired.set()
-        _inject_keyboard_interrupt(target)
-
-    watchdog = threading.Thread(target=_watch, daemon=True)
-    watchdog.start()
-    try:
-        return input(prompt)
-    finally:
-        stopped.set()
-        if not fired.is_set():
-            # The read ended before the deadline: no injection to wait
-            # for, the watchdog exits on its own.
-            watchdog.join(timeout=0)
-        else:
-            watchdog.join(timeout=1.0)
-
-
 def question_prompt() -> str:
     """The prompt shown when the model asks a question via the tool."""
     return "question (your answer goes to the model, empty line to finish): "
@@ -545,28 +463,20 @@ def _tool_question(
     (the caller disarms the interrupt listener around the prompt, putting
     the terminal back into cooked mode).
 
-    ``on_interrupt`` is called before every ``input()`` read (the caller
-    restores the terminal there). ``deadline`` (the ``time.monotonic()``
-    value at which the step is cancelled) runs in the background: it
+    The read goes through the unified prompt layer
+    (:func:`coding_harness.prompt.read_lines_until_blank`), so the
+    deadline handling lives there: ``deadline`` (the ``time.monotonic()``
+    value at which the step is cancelled) runs in the background and
     closes the blocking prompt with a ``KeyboardInterrupt`` when it
-    passes - the question ends like an empty one.
+    passes - the question ends like an empty one. ``on_interrupt`` (the
+    caller's listener-disarm hook) fires before the prompt is shown.
     """
     _require(args, "question")
     question = args["question"]
     ui.CONSOLE.print(ui.message_panel(question, title="question"))
-    lines: list[str] = []
-    prompt = question_prompt()
-    while True:
-        if on_interrupt is not None:
-            on_interrupt()
-        try:
-            line = _read_answer_line(prompt, deadline)
-        except (EOFError, KeyboardInterrupt):
-            break
-        if not line:
-            break
-        lines.append(line)
-    answer = "\n".join(lines)
+    if on_interrupt is not None:
+        on_interrupt()
+    answer = prompt_module.read_lines_until_blank(question_prompt(), deadline=deadline)
     if answer:
         ui.CONSOLE.print(ui.tool_panel(answer, "question: user answer"))
     return ui.ToolOutput(content=answer or "(the user did not answer)")

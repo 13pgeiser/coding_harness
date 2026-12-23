@@ -8,6 +8,7 @@ import openai
 from openai import OpenAI
 
 from coding_harness import guard as guard_module
+from coding_harness import prompt as prompt_module
 from coding_harness import tools as tools_module
 from coding_harness import ui
 from coding_harness.compaction import (
@@ -25,6 +26,18 @@ from coding_harness.interrupt import (
     ask_interruption,
     key_hint,
 )
+from coding_harness.prompt import (
+    ACTION_CONTINUE_RUN,
+    ACTION_EXIT,
+    ACTION_TEXT,
+    PromptSession,
+)
+
+# The /init command appends this prompt; the unified prompt handling
+# (the command decoding and the prompts themselves) lives in
+# coding_harness.prompt - the re-export keeps ``main.INIT_PROMPT``
+# working for the tests and external readers.
+INIT_PROMPT = prompt_module.INIT_PROMPT
 from coding_harness.retry import retry_request as _retry_request
 from coding_harness.tools import (
     SHELL_TIMEOUT,
@@ -39,48 +52,6 @@ from coding_harness.ui import ToolOutput
 # proxy must not hang the run indefinitely (the streaming loop enforces
 # the much shorter per-step deadline on top of it).
 CLIENT_TIMEOUT = 60.0
-# Prompt of the /init command: it asks the model to (re)create and keep
-# AGENTS.md up to date (see the command handling in _run_command).
-INIT_PROMPT = """\
-Refresh or create `AGENTS.md`
-
- — improve it in place, preserving verified guidance, cutting fluff,
- and reconciling with the current code.
-
-**Investigate:**
-
-- Start with the highest-value sources — README, manifests,
-  workspace/lockfiles, build/test/lint/typecheck config, CI and
-  pre-commit config, existing instruction files (AGENTS.md,
-  CLAUDE.md, cursor/copilot rules), and repo-local OpenCode config.
-  Only if still unclear, read a few representative files showing
-  how the system is wired. Trust executable config over prose docs.
-
-**Extract:**
-
-- Only facts an agent would otherwise miss — exact and non-obvious
-  commands (including single-test/focused verification and required
-  ordering), package/monorepo boundaries and real entrypoints,
-  toolchain quirks (codegen, migrations, artifacts, env loading),
-  test prerequisites and quirks, and constraints worth carrying over
-  from existing instruction files.
-
-**Questions:**
-
-- Ask only for things the repo cannot answer (undocumented conventions,
-  branch/PR/release expectations, missing prerequisites) — one short
-  batch max, via the question tool.
-
-**Writing rules:**
-
-- Keep only high-signal, repo-specific content: commands agents would
-  guess wrong, non-obvious architecture notes, deviations from
-  framework defaults, setup/env gotchas, references to authoritative
-  instruction sources. Omit generic advice, tutorials, exhaustive trees,
-  obvious conventions, unverifiable claims, and content better placed
-  elsewhere. When in doubt, omit. Short sections and bullets; scale
-  length to repo complexity.
-"""
 # Name of the session file the conversation exchanges are logged to.
 SESSION_FILE = ".coding_harness_session.jsonl"
 # Pause (seconds) after the "not inside a Docker container" warning banner,
@@ -395,6 +366,21 @@ def _run_tool_call(
     return action
 
 
+def _show_summary(summary: str) -> None:
+    """Display the complete compaction checkpoint in a rich box."""
+    ui.CONSOLE.print(ui.compaction_panel(summary))
+
+
+def _compact_started() -> None:
+    """Note shown when a compaction really starts.
+
+    Compaction (pruning + possibly chunked summarization calls) can take a
+    while; the message tells the user the harness is working instead of
+    looking stuck.
+    """
+    ui.CONSOLE.print("[cyan]Compaction in progress...[/cyan]")
+
+
 def _ask_pending_context(interrupt: InterruptRequest | None) -> None:
     """Ask for the follow-up context of a queued key press, once.
 
@@ -419,28 +405,14 @@ def _ask_pending_context(interrupt: InterruptRequest | None) -> None:
         interrupt.ask_context()
 
 
-def _show_summary(summary: str) -> None:
-    """Display the complete compaction checkpoint in a rich box."""
-    ui.CONSOLE.print(ui.compaction_panel(summary))
-
-
-def _compact_started() -> None:
-    """Note shown when a compaction really starts.
-
-    Compaction (pruning + possibly chunked summarization calls) can take a
-    while; the message tells the user the harness is working instead of
-    looking stuck.
-    """
-    ui.CONSOLE.print("[cyan]Compaction in progress...[/cyan]")
-
-
 def _force_compaction(compactor: Compactor, messages: list, loop_guard=None) -> bool:
     """Handle the ``/compact`` command: compact the history right now.
 
-    Note: the ``/compact`` command returns ``"continue-run"`` only at
-    the interruption prompt; at the idle ``> `` prompt it returns
-    ``"continue"`` (the run already finished - only ``/init`` starts a
-    run from there). See :func:`_run_command`.
+    Note: ``/compact`` at the interruption prompt continues the agent
+    right away (``"continue-run"``); at the idle ``> `` prompt it only
+    reports the compaction and stays idle (``"continue"`` - only
+    ``/init`` starts a run from there). See
+    :meth:`coding_harness.prompt.PromptSession.handle_command`.
 
     The automatic thresholds play no role (the user forces the
     compaction); the automatic compaction still triggers on its own when
@@ -454,6 +426,11 @@ def _force_compaction(compactor: Compactor, messages: list, loop_guard=None) -> 
         # (the same reset the automatic compaction performs).
         loop_guard.reset()
     return compacted
+
+
+# The public name the unified prompt layer calls (prompt.PromptSession);
+# the underscore alias above keeps the established test import working.
+force_compaction = _force_compaction
 
 
 # 4. The agent loop
@@ -761,24 +738,19 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _ask_multiline(prompt: str) -> str:
-    """Read a (multi-line) prompt from stdin; an empty line ends the input."""
-    lines: list[str] = []
-    while True:
-        try:
-            line = input(prompt if not lines else "  ")
-        except EOFError:
-            break
-        if not line:
-            break
-        lines.append(line)
-    return "\n".join(lines)
+def _ask_prompt(session: PromptSession | None = None) -> str:
+    """Get the initial prompt: --prompt, interactive input, or TASK.md.
 
-
-def _ask_prompt() -> str:
-    """Get the initial prompt: --prompt, interactive input, or TASK.md."""
+    With a ``session`` (the unified interactive prompt layer, used when
+    the run is not ``--exit``) the initial prompt is read through it;
+    otherwise the prompt comes from the piped stdin (or TASK.md).
+    """
     if sys.stdin.isatty():
-        return _ask_multiline("prompt: ")
+        if session is not None:
+            return session.read_start_prompt()
+        return prompt_module.read_lines_until_blank(
+            prompt_module.START_PROMPT, read_line=prompt_module.read_line
+        )
     data = sys.stdin.read()
     if data.strip():
         return data
@@ -831,23 +803,14 @@ def confirm(message: str, default: bool) -> bool | None:
     ``None`` means "no usable stdin" (e.g. a closed pipe): the caller
     falls back to ``default`` without blocking on the question.
     """
-    suffix = "[Y/n]" if default else "[y/N]"
-    while True:
-        try:
-            answer = input(f"{message} {suffix} ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            return default
-        except (OSError, ValueError):
-            # No usable stdin (a closed pipe): never block on the question.
-            return None
-        if not answer:
-            # An empty reply takes the default.
-            return default
-        if answer in ("y", "yes"):
-            return True
-        if answer in ("n", "no"):
-            return False
-        print("Please answer 'y' or 'n'.")
+    return _ConfirmSession().confirm(message, default)
+
+
+class _ConfirmSession(PromptSession):
+    """The minimal session behind :func:`confirm` (no history needed)."""
+
+    def __init__(self):
+        super().__init__([], None)
 
 
 def resume_session(
@@ -885,14 +848,14 @@ def resume_session(
     return messages
 
 
-def _ask_followup() -> str | None:
-    """Wait for the next follow-up prompt; None when stdin is closed."""
-    try:
-        return input("> ").strip()
-    except (EOFError, KeyboardInterrupt):
-        return None
-    except OSError:
-        return None
+def _ask_followup(session: PromptSession) -> str | None:
+    """Wait for the next follow-up prompt; None when stdin is closed.
+
+    Thin wrapper over :meth:`PromptSession.read_followup` (the unified
+    interactive prompt handling): the session reads the ``> `` prompt and
+    turns a closed stdin / Ctrl-C into None.
+    """
+    return session.read_followup()
 
 
 def _run_command(
@@ -904,13 +867,15 @@ def _run_command(
 ) -> str | bool:
     """Handle one slash command from the interactive prompt.
 
-    Returns ``"continue"`` (keep the loop going - at the idle ``> ``
+    Thin wrapper over :meth:`PromptSession.handle_command` (the unified
+    command decoding and handling): the session decodes the command and
+    reports ``"continue"`` (keep the loop going - at the idle ``> ``
     prompt), ``"continue-run"`` (keep going *and* run the agent again
     right away, without the idle prompt: ``/init`` at either prompt;
-    ``/compact`` only at the interruption prompt, not at the idle
-    one), ``"exit"`` (leave the loop) or ``False`` (the command was
-    not a slash command at all - the caller treats it as a regular
-    follow-up prompt).
+    ``/compact`` only at the interruption prompt, not at the idle one),
+    ``"exit"`` (leave the loop) or ``False`` (the command was not a
+    slash command at all - the caller treats it as a regular follow-up
+    prompt).
 
     ``idle`` marks the idle ``> `` prompt (the run already finished
     and nothing is queued): ``/compact`` there only reports the
@@ -924,36 +889,14 @@ def _run_command(
     run (the "interrupt (add context...)" prompt), so ``/compact`` and
     friends work there too instead of being delivered to the model.
     """
-    if not command.startswith("/"):
-        return False
-    if command == "/exit":
-        return "exit"
-    if command == "/compact":
-        # Force a compaction at this point (the automatic compaction
-        # keeps working when nothing is typed).
-        if _force_compaction(compactor, messages, loop_guard):
-            ui.CONSOLE.print("[cyan]Compacted the conversation history.[/cyan]")
-        else:
-            ui.CONSOLE.print(
-                "[yellow]Nothing to compact: the history is too "
-                "short, or it is all critical context.[/yellow]"
-            )
-        # At the idle prompt the run already finished: the compaction
-        # is only reported and the loop stays idle (the automatic
-        # compaction keeps working when the user does nothing). At the
-        # interruption prompt the agent continues right away (the loops
-        # keep going without the idle prompt - no /continue needed).
-        return "continue" if idle else "continue-run"
-    if command == "/init":
-        # Ask the model to (re)create AGENTS.md right away: the prompt
-        # is appended to the history, so both the idle prompt and the
-        # interruption prompt continue the agent with it.
-        messages.append({"role": "user", "content": INIT_PROMPT})
-        if compactor.session_log is not None:
-            compactor.session_log.log_message(messages[-1])
-        return "continue-run"
-    ui.CONSOLE.print(f"[red]Unknown command '{command}'. Type /exit to quit.[/red]")
-    return "continue"
+    session = PromptSession(
+        messages,
+        compactor,
+        loop_guard,
+        session_log=compactor.session_log,
+    )
+    action = session.handle_command(command, idle=idle)
+    return False if action == ACTION_TEXT else action
 
 
 def main() -> None:
@@ -1029,6 +972,15 @@ def main() -> None:
     # normally (prompts, questions, exit).
     listener = InterruptListener(interrupt, lambda raw: _trigger_interrupt(interrupt))
     listener.start()
+    # The unified interactive prompt handling (never used with --exit):
+    # every prompt of the session - the initial one, the idle "> "
+    # prompt and the follow-up context of a queued interrupt press - is
+    # read through it, and every slash command is decoded and handled
+    # there too. The compactor (and its session log) is attached below,
+    # once it is built.
+    prompt_session = PromptSession(
+        [], None, loop_guard, interactive=not args.exit, disarm=listener.disarm
+    )
     if session_log is not None:
         initial_messages = resume_session(path, args.exit, session_log)
     if initial_messages is not None:
@@ -1053,7 +1005,9 @@ def main() -> None:
         else:
             if task_md:
                 prompt += "Implement TASK.md\n"
-            extra = args.prompt if args.prompt is not None else _ask_prompt()
+            extra = (
+                args.prompt if args.prompt is not None else _ask_prompt(prompt_session)
+            )
             if extra:
                 prompt += extra + "\n"
 
@@ -1075,6 +1029,10 @@ def main() -> None:
             session_log.log_message(messages[0])
             session_log.log_message(messages[1])
     compactor = Compactor(client, model, max_context, session_log=session_log)
+    # The prompt layer now works on the real conversation and its log.
+    prompt_session.messages = messages
+    prompt_session.compactor = compactor
+    prompt_session.session_log = session_log
     try:
         run_agent(
             client,
@@ -1118,10 +1076,15 @@ def main() -> None:
         return True
 
     def _handle_command(command: str, idle: bool = False) -> str | None:
-        """Handle a slash command: "continue"/"continue-run"/"exit", or
-        None when the text is not a slash command at all."""
-        result = _run_command(command, compactor, messages, loop_guard, idle=idle)
-        return None if result is False else str(result)
+        """Handle a slash command through the prompt layer.
+
+        Returns the action the :class:`~coding_harness.prompt.PromptSession`
+        reported (``"continue"``, ``"continue-run"``, ``"exit"``), or
+        None when the text is not a slash command at all (the caller
+        treats it as a regular follow-up prompt).
+        """
+        action = prompt_session.handle_command(command, idle=idle)
+        return None if action == ACTION_TEXT else action
 
     def _continue_with_queued_message() -> bool:
         """Continue the conversation with the queued interrupt message.
@@ -1139,7 +1102,7 @@ def main() -> None:
         if not text:
             # An empty press only stopped the run: nothing to continue.
             return True
-        if text.startswith("/"):
+        if prompt_module.decode_command(text) is not None:
             # A slash command typed at the interruption prompt (or
             # queued by a listener): handle it here - the command must
             # not be delivered to the model as a regular message.
@@ -1147,16 +1110,14 @@ def main() -> None:
             # ``/compact`` continues the agent right away (the loops
             # keep going after the compaction, without the idle prompt).
             action = _handle_command(text.strip())
-            if action == "exit":
+            if action == ACTION_EXIT:
                 nonlocal exit_requested
                 exit_requested = True
                 return True
-            if action == "continue-run":
+            if action == ACTION_CONTINUE_RUN:
                 return _run_agent()
             return True
-        messages.append({"role": "user", "content": text})
-        if compactor.session_log is not None:
-            compactor.session_log.log_message(messages[-1])
+        prompt_session.add_user_message(text)
         return _run_agent()
 
     # A /exit typed at the interruption prompt (a queued message) ends
@@ -1182,8 +1143,11 @@ def main() -> None:
         # /exit ends the loop without an idle prompt.
         if _continue_with_queued_message():
             continue
-        listener.disarm()  # input() needs the terminal in cooked mode
-        command = _ask_followup()
+        # The idle prompt: the prompt layer disarms the listener (the
+        # terminal goes back to cooked mode, no spinner around it) and
+        # reads the "> " line; the step timeout keeps running in the
+        # background (nothing of the run is armed while it waits).
+        command = _ask_followup(prompt_session)
         if _continue_with_queued_message():
             # An interrupt arrived while the prompt was shown: continue
             # with its (possibly empty) message.
@@ -1194,21 +1158,19 @@ def main() -> None:
         if not command:
             continue
         action = _handle_command(command, idle=True)
-        if action == "exit":
+        if action == ACTION_EXIT:
             exit_requested = True
             break
-        if action == "continue-run":
+        if action == ACTION_CONTINUE_RUN:
             # The command asked for a run right away (/init): the agent
             # continues with the appended prompt, no idle prompt in
             # between.
             _run_agent()
             continue
         if action:
-            # A slash command (handled by _handle_command): continue.
+            # A slash command (handled by the prompt layer): continue.
             continue
-        messages.append({"role": "user", "content": command})
-        if compactor.session_log is not None:
-            compactor.session_log.log_message(messages[-1])
+        prompt_session.add_user_message(command)
         _run_agent()
 
     # A clean exit: the session file is removed (an interrupted run -
