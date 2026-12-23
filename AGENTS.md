@@ -37,7 +37,18 @@ conversation.
 ## Prompt selection
 
 - `--prompt` given: it takes precedence; the run honors `--exit`. (If
-  TASK.md also exists, "Implement TASK.md" is still appended.)
+  TASK.md also exists, "Implement TASK.md" is still appended.) A
+  one-line `--prompt` starting with `/` is a **slash command**, not a
+  message for the model: it goes through the same unified command
+  handling as the interactive prompts (`--prompt "/init"` refreshes
+  AGENTS.md right away, `--prompt "/exit"` ends the session). An
+  unknown command reports an error and returns to the `> ` prompt
+  (interactive) or exits with a fatal error (`--exit`); a command that
+  cannot run in the non-interactive mode (`/exit`, unknown, plain
+  `/compact`) is a fatal error there. The same applies to the
+  interactive `prompt:` prompt: a single line typed there starting
+  with `/` is a command too (a multi-line input is never one), so
+  `/init` typed at `prompt:` refreshes AGENTS.md right away.
 - No `--prompt` and TASK.md exists: the agent runs immediately with
   "Implement TASK.md" — no interaction until the task is done. Without
   `--exit` it then asks for follow-up input.
@@ -164,8 +175,9 @@ the token budget (`coding_harness/compaction.py`):
 
 If the session file exists at startup (a previous run was interrupted by a
 crash, Ctrl-C or SIGTERM), the harness asks **"Resume previous session?
-[Y/n]"** — the default is `y` with `--exit`, so non-interactive TASK.md
-runs never block; answering `n` starts a fresh session instead. On resume,
+[Y/n]"** — the question is **never asked with `--exit`**: the non-
+interactive mode simply resumes the previous session (it never blocks);
+answering `n` starts a fresh session instead. On resume,
 only `type: "message"` events are replayed (`replay_messages`); damaged
 lines are skipped, and assistant `tool_calls` whose `tool` responses were
 never logged (interrupted during tool execution) are completed with an
@@ -272,13 +284,16 @@ The agent (see `coding_harness/tools.py`) can use these tools:
 
 ## AGENTS.md refresh command
 
-`/init` (at the `> ` follow-up prompt or at the interruption prompt)
-appends the `INIT_PROMPT` user message (`coding_harness/prompt.py`,
-re-exported by `main.py`) asking the model to refresh or create
-`AGENTS.md` right away — investigate the repo, extract high-signal
-facts, ask the user (via the `question` tool) only about what the repo
-cannot answer — and then continues the agent. Like `/compact`, it
-returns `"continue-run"` (no idle prompt in between).
+`/init` (at the `prompt:` prompt, the `> ` follow-up prompt, the
+interruption prompt or passed with `--prompt "/init"`) appends the
+`INIT_PROMPT` user message
+(`coding_harness/prompt.py`, re-exported by `main.py`) asking the model
+to refresh or create `AGENTS.md` right away — investigate the repo,
+extract high-signal facts, ask the user (via the `question` tool) only
+about what the repo cannot answer — shows the prompt in a panel (so the
+user sees what is being sent to the model) and then continues the
+agent. Like `/compact`, it returns `"continue-run"` (no idle prompt in
+between).
 
 ## Unified prompt handling
 
@@ -292,6 +307,15 @@ in `coding_harness/prompt.py`:
   file). `decode_command` + `handle_command` do the command decoding
   (`/exit`, `/compact`, `/init`) and report the next action
   (`"exit"` / `"continue"` / `"continue-run"` / regular text).
+- The command handling is **unified**: a one-line `--prompt` *or* a
+  single line typed at the interactive `prompt:` prompt starting with
+  `/` goes through the same `handle_command` (e.g. `--prompt "/init"`
+  and typing `/init` at `prompt:` both refresh AGENTS.md right away;
+  a multi-line `prompt:` input is never a command). An unknown command
+  reports an error and returns to the `> ` prompt (interactive) or
+  exits with a fatal error (`--exit`); a command that cannot run in
+  the non-interactive mode (`/exit`, unknown, plain `/compact`) is a
+  fatal error there.
 - The prompts are only used in interactive mode; `main.py` keeps thin
   wrappers (`_ask_prompt`, `_ask_followup`, `_run_command`) for the
   established call sites.

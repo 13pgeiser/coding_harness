@@ -232,6 +232,11 @@ class PromptSession:
     replaces the shared multi-line reader; it is called with the prompt
     and the list of typed lines, so it can end the input itself (an
     empty line does). The default reads through the built-in ``input()``.
+    ``commands`` makes the ``prompt:`` prompt a *command* prompt: a
+    single line starting with ``/`` is decoded and handled as a slash
+    command instead of being delivered to the model as the initial
+    prompt (the unified command handling - ``/init`` typed at the
+    ``prompt:`` prompt works like ``--prompt "/init"``).
     """
 
     def __init__(
@@ -243,6 +248,7 @@ class PromptSession:
         interactive: bool = True,
         session_log: SessionLog | None = None,
         disarm=lambda: None,
+        commands: bool = False,
     ):
         self.messages = messages
         self.compactor = compactor
@@ -250,6 +256,7 @@ class PromptSession:
         self.interactive = interactive
         self.session_log = session_log
         self._disarm = disarm
+        self.commands = commands
         # The shared multi-line reader (the ``prompt:``-style prompts):
         # ``read_lines(prompt, lines)`` returns the typed text; an empty
         # line (or EOF / Ctrl-C) ends the input.
@@ -294,9 +301,22 @@ class PromptSession:
         return self._read_lines(CONTEXT_PROMPT, [])
 
     def read_start_prompt(self) -> str:
-        """The initial prompt on a live terminal (multi-line)."""
+        """The initial prompt on a live terminal (multi-line).
+
+        With ``commands`` a single line starting with ``/`` is a slash
+        command, not a prompt: it is returned as-is and the caller
+        decodes it with :meth:`handle_command` (a single line cannot be
+        told from a multi-line prompt until it is complete, so the whole
+        line is taken and decoded afterwards).
+        """
         self._prepare()
-        return self._read_lines(START_PROMPT, [])
+        text = self._read_lines(START_PROMPT, [])
+        # With ``commands`` a single line starting with "/" is a slash
+        # command (the caller decodes it with :meth:`handle_command`);
+        # a multi-line prompt is never one.
+        if self.commands and "\n" not in text and decode_command(text) is not None:
+            return text.strip()
+        return text
 
     def confirm(self, message: str, default: bool) -> bool | None:
         """Ask a yes/no question; the answer of ``default`` ends an empty reply.
@@ -354,8 +374,11 @@ class PromptSession:
         if name == "init":
             # Ask the model to (re)create AGENTS.md right away: the
             # prompt is appended to the history, so both the idle prompt
-            # and the context prompt continue the agent with it.
+            # and the context prompt continue the agent with it. The
+            # prompt itself is shown in a panel, so the user sees what
+            # is about to be sent to the model (what is happening).
             self.add_user_message(INIT_PROMPT)
+            ui.CONSOLE.print(ui.message_panel(INIT_PROMPT, title="user (/init)"))
             return ACTION_CONTINUE_RUN
         ui.CONSOLE.print(f"[red]Unknown command '/{name}'. Type /exit to quit.[/red]")
         return ACTION_CONTINUE

@@ -204,6 +204,31 @@ def test_read_start_prompt_disarms_and_uses_the_start_prompt(monkeypatch):
     assert prompts == [START_PROMPT]
 
 
+def test_read_start_prompt_command_mode_returns_a_single_slash_line(monkeypatch):
+    """With ``commands`` a single "/"-line comes back stripped."""
+    session, fake_input = make_session(["  /init  ", ""])
+    session.commands = True
+    monkeypatch.setattr(prompt_module, "read_line", fake_input)
+    assert session.read_start_prompt() == "/init"
+
+
+def test_read_start_prompt_command_mode_never_returns_a_command_multi_line(
+    monkeypatch,
+):
+    """A multi-line prompt is never a command (even when it starts with /)."""
+    session, fake_input = make_session(["/init", "more lines", ""])
+    session.commands = True
+    monkeypatch.setattr(prompt_module, "read_line", fake_input)
+    assert session.read_start_prompt() == "/init\nmore lines"
+
+
+def test_read_start_prompt_without_commands_returns_plain_text(monkeypatch):
+    """Without ``commands`` a "/"-line is just the prompt text."""
+    session, fake_input = make_session(["/init", ""])
+    monkeypatch.setattr(prompt_module, "read_line", fake_input)
+    assert session.read_start_prompt() == "/init"
+
+
 # --- PromptSession.confirm --------------------------------------------------------
 
 
@@ -262,7 +287,7 @@ def test_handle_command_exit():
     assert session.handle_command("/exit now") == ACTION_EXIT
 
 
-def test_handle_command_init_appends_the_prompt_and_logs(monkeypatch):
+def test_handle_command_init_appends_the_prompt_and_logs(capsys):
     from coding_harness.compaction import SessionLog
 
     messages: list = []
@@ -274,6 +299,11 @@ def test_handle_command_init_appends_the_prompt_and_logs(monkeypatch):
     assert session.handle_command("/init") == ACTION_CONTINUE_RUN
     assert messages == [{"role": "user", "content": INIT_PROMPT}]
     assert logged == messages
+    # The prompt fed to the model is displayed, so the user sees what is
+    # about to happen.
+    out = capsys.readouterr().out
+    assert "user (/init)" in out
+    assert "Refresh or create `AGENTS.md`" in out
 
 
 def test_handle_command_unknown_reports_and_continues(monkeypatch, capsys):

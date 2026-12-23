@@ -67,7 +67,14 @@ python -m coding_harness --base-url http://localhost:8080/v1
 ### Prompt selection
 
 - `--prompt` given: it takes precedence (and `TASK.md`, if it exists, is
-  still appended). The run honors `--exit`.
+  still appended). The run honors `--exit`. A one-line `--prompt`
+  starting with `/` is a **slash command**, not a message for the model
+  (e.g. `--prompt "/init"` refreshes `AGENTS.md` right away,
+  `--prompt "/exit"` ends the session). The same applies to the
+  interactive `prompt:` prompt: a single line typed there starting
+  with `/` is a command too (a multi-line input is never one). An
+  unknown command reports an error and returns to the `> ` prompt — or
+  exits with a fatal error in `--exit` mode.
 - No `--prompt` and a `TASK.md` exists: the agent runs immediately with
   "Implement TASK.md" — no interaction until the task is done. Without
   `--exit` it then asks for follow-up input.
@@ -84,8 +91,9 @@ The typical non-interactive workflow:
 The agent reads `AGENTS.md` (if present) and `TASK.md`, works through the
 task with its tools and exits when it is done. If the previous run was
 interrupted (crash, Ctrl-C, SIGTERM), the harness offers to **resume the
-previous session** at startup — the default is "yes" in `--exit` mode, so
-non-interactive runs never block.
+previous session** at startup — in `--exit` mode the question is not
+asked at all: the previous session is simply resumed, so non-interactive
+runs never block.
 
 ### Interactive follow-ups
 
@@ -97,8 +105,14 @@ The following slash commands are understood at the prompt:
 - `/compact` — force a context compaction right now (the automatic
   compaction still triggers on its own).
 - `/init` — ask the model to refresh or create `AGENTS.md` right away:
-  a detailed prompt is appended to the conversation and the agent
-  continues immediately (at the interruption prompt too).
+  a detailed prompt is appended to the conversation (and displayed, so
+  you see what is being sent to the model) and the agent continues
+  immediately (at the interruption prompt and with `--prompt "/init"`
+  too).
+
+Unknown commands report an error and leave you at the prompt; with
+`--exit` a command that cannot run there (`/exit`, unknown, `/compact`)
+is a fatal error instead of a silent drop.
 
 The model can also **ask you questions** with its `question` tool: your
 answer is fed back to the model verbatim, and you see what you type as

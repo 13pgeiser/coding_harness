@@ -826,7 +826,10 @@ def resume_session(
     """
     if path is None or not os.path.exists(path):
         return None
-    answer = confirm("Resume previous session?", default)
+    # The resume question is never asked in the non-interactive mode
+    # (--exit): the previous session is simply resumed there (it is the
+    # only way a non-interactive run can continue an interrupted task).
+    answer = True if default else confirm("Resume previous session?", default)
     if answer is None:
         answer = default
     if not answer:
@@ -978,11 +981,50 @@ def main() -> None:
     # read through it, and every slash command is decoded and handled
     # there too. The compactor (and its session log) is attached below,
     # once it is built.
+    # The initial prompt is a command prompt too: a single line starting
+    # with "/" typed at it is a slash command (the unified command
+    # handling), not a message for the model.
     prompt_session = PromptSession(
-        [], None, loop_guard, interactive=not args.exit, disarm=listener.disarm
+        [],
+        None,
+        loop_guard,
+        interactive=not args.exit,
+        disarm=listener.disarm,
+        commands=True,
     )
     if session_log is not None:
         initial_messages = resume_session(path, args.exit, session_log)
+
+    # A slash command given as the initial prompt - passed with
+    # --prompt *or* typed at the interactive ``prompt:`` prompt - is a
+    # harness command, not a message for the model: it goes through the
+    # same unified command handling as the other prompts, so e.g.
+    # ``--prompt "/init"`` (or ``/init`` at the ``prompt:`` prompt)
+    # refreshes AGENTS.md right away. The command never becomes part of
+    # the user prompt; the command itself is handled once the
+    # conversation exists (``_dispatch_prompt_command`` below). A
+    # multi-line typed prompt is never a command (only a single line
+    # starting with "/" is), so it stays the regular initial prompt.
+    command = None
+    typed_prompt: str | None = None
+    if args.prompt is not None and prompt_module.decode_command(args.prompt):
+        command = args.prompt.strip()
+    elif (
+        args.prompt is None
+        # TASK.md auto-runs right away: the ``prompt:`` prompt is only
+        # asked when the user has to provide the prompt (no TASK.md).
+        and not task_md
+        and not args.exit
+        and initial_messages is None
+        and sys.stdin.isatty()
+    ):
+        typed_prompt = prompt_session.read_start_prompt()
+        if "\n" not in typed_prompt and prompt_module.decode_command(typed_prompt):
+            # A single line starting with "/": the unified command
+            # handling takes over (it is never delivered to the model).
+            command = typed_prompt.strip()
+            typed_prompt = None
+
     if initial_messages is not None:
         messages = initial_messages
         ui.CONSOLE.print("[bold cyan]Resumed previous session.[/bold cyan]")
@@ -998,18 +1040,29 @@ def main() -> None:
         prompt += f"Note: run_shell commands are executed with a timeout of {SHELL_TIMEOUT}s.\n"
         prompt += "Read AGENTS.md if it exists.\n"
 
-        if task_md and args.prompt is None:
-            # No explicit prompt: run TASK.md right away, without interaction.
-            prompt += "Implement TASK.md\n"
+        if command is not None:
+            # The initial input was a slash command: it is handled
+            # below, never delivered to the model as the prompt.
             extra = ""
-        else:
+        elif args.prompt is not None:
+            # --prompt takes precedence; if TASK.md also exists,
+            # "Implement TASK.md" is still appended.
             if task_md:
                 prompt += "Implement TASK.md\n"
-            extra = (
-                args.prompt if args.prompt is not None else _ask_prompt(prompt_session)
-            )
-            if extra:
-                prompt += extra + "\n"
+            extra = args.prompt
+        elif task_md:
+            # No --prompt and TASK.md exists: run TASK.md right away.
+            prompt += "Implement TASK.md\n"
+            extra = ""
+        elif typed_prompt is not None:
+            # The initial prompt was typed at the interactive
+            # ``prompt:`` prompt (already read above).
+            extra = typed_prompt
+        else:
+            # Neither --prompt nor TASK.md: ask the user for the prompt.
+            extra = _ask_prompt(prompt_session)
+        if extra:
+            prompt += extra + "\n"
 
         if not is_docker():
             ui.CONSOLE.print(ui.docker_banner())
@@ -1017,10 +1070,6 @@ def main() -> None:
             # user can abort before commands run directly on the host.
             time.sleep(DOCKER_WARNING_DELAY)
         ui.CONSOLE.print(prompt)
-        # The run starts right away (TASK.md mode): arm the interrupt
-        # keys before the first model request goes out.
-        listener.arm()
-
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
@@ -1033,21 +1082,6 @@ def main() -> None:
     prompt_session.messages = messages
     prompt_session.compactor = compactor
     prompt_session.session_log = session_log
-    try:
-        run_agent(
-            client,
-            model,
-            messages,
-            max_context,
-            args.step_timeout,
-            loop_guard,
-            compactor,
-            interrupt=interrupt,
-            interactive=interactive,
-            listener_disarm=listener.disarm,
-        )
-    finally:
-        listener.disarm()
 
     def _run_agent() -> bool:
         """Run the agent on the current history (always returns True).
@@ -1064,7 +1098,7 @@ def main() -> None:
                 model,
                 messages,
                 max_context,
-                step_timeout=args.step_timeout,
+                args.step_timeout,
                 loop_guard=loop_guard,
                 compactor=compactor,
                 interrupt=interrupt,
@@ -1074,6 +1108,70 @@ def main() -> None:
         finally:
             listener.disarm()
         return True
+
+    def _dispatch_prompt_command() -> bool:
+        """Handle a slash command passed with ``--prompt``.
+
+        The command is a harness command, not a message for the model:
+        it goes through the same unified command handling as the
+        interactive prompts, so e.g. ``--prompt "/init"`` refreshes
+        AGENTS.md right away. Returns False when the session must end
+        without ever running the agent (an ``/exit``-like command, an
+        unknown command reported to the user - and any command with
+        ``--exit`` that cannot run there, which is a fatal error).
+        """
+        text = (command or "").strip()
+        action = prompt_session.handle_command(text, idle=True)
+        if action == prompt_module.ACTION_CONTINUE_RUN:
+            # /init (and a forced /compact): the agent continues right
+            # away with the appended prompt - the run below picks the
+            # conversation up.
+            return _run_agent()
+        if action == prompt_module.ACTION_EXIT:
+            return False
+        if args.exit:
+            # A non-interactive run cannot serve a command that does not
+            # continue it (an unknown command, /exit, a plain /compact):
+            # a clear fatal error instead of silently dropping the prompt.
+            print(
+                f"Error: '{text}' cannot run in the non-interactive mode (--exit).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        # Interactive: the command was handled (or reported as unknown);
+        # the follow-up loop below takes over from here - the command
+        # itself was never delivered to the model. ``extra`` marks the
+        # run as interactive (the follow-up loop is entered right away).
+        nonlocal extra
+        extra = True
+        return True
+
+    if command is not None:
+        if not _dispatch_prompt_command():
+            # The command ended the session (an ``/exit``): a clean
+            # exit - the listener is stopped and any session file is
+            # removed like at the end of a regular run.
+            listener.stop()
+            if session_log is not None:
+                session_log.delete()
+            return
+    else:
+        listener.arm()
+        try:
+            run_agent(
+                client,
+                model,
+                messages,
+                max_context,
+                args.step_timeout,
+                loop_guard,
+                compactor,
+                interrupt=interrupt,
+                interactive=interactive,
+                listener_disarm=listener.disarm,
+            )
+        finally:
+            listener.disarm()
 
     def _handle_command(command: str, idle: bool = False) -> str | None:
         """Handle a slash command through the prompt layer.
@@ -1134,7 +1232,18 @@ def main() -> None:
     # The loop is entered when the run was interactive (TASK.md or a prompt
     # was used) or when a previous session was resumed. A /exit typed at
     # an idle prompt sets ``exit_requested``, which ends the loop.
-    interactive_session = initial_messages is not None or bool(task_md or extra)
+    # A command dispatched from the initial prompt (``command``) keeps
+    # the session interactive too (the follow-up loop is entered even
+    # when the command itself replaced the prompt).
+    # When TASK.md exists and no --prompt is given, the session is
+    # interactive (the agent runs TASK.md and then asks for follow-up
+    # prompts unless --exit is given).
+    interactive_session = (
+        initial_messages is not None
+        or task_md
+        or extra is not None
+        or command is not None
+    )
     while not args.exit and interactive_session and not exit_requested:
         # A queued press (during the run or an empty one) is consumed
         # here: its message - if any - continues the conversation

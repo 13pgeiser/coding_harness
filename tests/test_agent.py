@@ -1233,6 +1233,17 @@ def test_ask_prompt_tty_asks_multiline(monkeypatch):
     assert _ask_prompt() == "line one\nline two"
 
 
+def test_ask_prompt_tty_with_session_uses_the_session(monkeypatch):
+    """With a session the initial prompt is read through it."""
+    from coding_harness.main import _ask_prompt
+    from coding_harness.prompt import PromptSession
+
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(is_tty=True))
+    session = PromptSession([], mock.MagicMock())
+    session._read_lines = lambda prompt, lines: "typed through the session"
+    assert _ask_prompt(session) == "typed through the session"
+
+
 def test_ask_prompt_reads_piped_stdin(monkeypatch):
     from coding_harness.main import _ask_prompt
 
@@ -1326,6 +1337,31 @@ def test_main_task_md_runs_without_interaction(monkeypatch, tmp_path, capsys):
     assert prompts == ["> "]
     run_agent_mock.assert_called_once()
     assert "You are an autonomous coding agent" in str(run_agent_mock.call_args)
+
+
+def test_main_task_md_on_tty_runs_without_prompt_request(monkeypatch, capsys, tmp_path):
+    """On a real terminal TASK.md still auto-runs: no ``prompt:`` prompt.
+
+    The startup ``prompt:`` prompt is only asked when the user must
+    provide the prompt (no TASK.md, no --prompt) - a terminal session
+    with TASK.md starts the run immediately (the regression that
+    started this: ``prompt: `` appeared even though TASK.md existed).
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "TASK.md").write_text("do it", encoding="utf-8")
+
+    # A real terminal (tty) - the environment where the bug happened.
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(is_tty=True))
+
+    # Every input() call is recorded; a line other than the idle "> "
+    # prompt (the "prompt:" request) fails the test.
+    def fake_input(prompt=""):
+        if not prompt.startswith("> "):
+            raise AssertionError(f"unexpected prompt asked: {prompt!r}")
+        raise EOFError  # ends the follow-up loop
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    _run_main_real(["--model", "m"], models=[])
 
 
 def test_main_step_timeout_passed_to_run_agent():
@@ -1736,6 +1772,353 @@ def test_main_init_command_at_the_idle_prompt(tmp_path, monkeypatch):
     assert not any(
         msg.get("content") == "/init" for messages in runs for msg in messages
     )
+
+
+def test_main_init_command_from_prompt_line(tmp_path, monkeypatch, capsys):
+    """A slash command passed with --prompt is handled, not delivered.
+
+    ``--prompt "/init"`` triggers the same unified command handling as
+    the interactive prompt: the AGENTS.md refresh prompt is appended to
+    a real conversation (system + user goal) and the agent runs with it;
+    the command itself is never delivered to the model verbatim.
+    """
+    from coding_harness.main import INIT_PROMPT
+
+    monkeypatch.chdir(tmp_path)
+    runs = []
+
+    def fake_run_agent(client, model, messages, *args, **kwargs):
+        runs.append(list(messages))
+
+    with (
+        mock.patch.object(
+            sys, "argv", ["coding_harness", "--model", "m", "--prompt", "/init"]
+        ),
+        mock.patch.object(sys, "stdin", _FakeStdin(is_tty=False)),
+        mock.patch(
+            "coding_harness.main.OpenAI",
+            return_value=mock.MagicMock(
+                models=mock.MagicMock(
+                    list=mock.Mock(
+                        return_value=mock.MagicMock(data=[SimpleNamespace(id="m")])
+                    )
+                )
+            ),
+        ),
+        mock.patch("coding_harness.main.run_agent", side_effect=fake_run_agent),
+        mock.patch("coding_harness.main.session_path", return_value=None),
+        mock.patch("coding_harness.main.time.sleep"),
+        mock.patch("builtins.input", side_effect=EOFError),
+    ):
+        main()
+
+    assert len(runs) == 1
+    assert runs[0][0]["role"] == "system"
+    # The appended user message is the AGENTS.md refresh prompt ...
+    assert {"role": "user", "content": INIT_PROMPT} in runs[0]
+    # ... and the command itself was never delivered verbatim.
+    assert not any(msg.get("content") == "/init" for msg in runs[0])
+    # The prompt was displayed to the user (what is happening).
+    out = capsys.readouterr().out
+    assert "user (/init)" in out
+
+
+def test_main_exit_command_from_prompt_line_exits(tmp_path, monkeypatch, capsys):
+    """``--prompt "/exit"`` leaves immediately: no agent run happens."""
+    monkeypatch.chdir(tmp_path)
+    run_agent_mock = mock.Mock()
+    with (
+        mock.patch.object(
+            sys, "argv", ["coding_harness", "--model", "m", "--prompt", "/exit"]
+        ),
+        mock.patch.object(sys, "stdin", _FakeStdin(is_tty=False)),
+        mock.patch(
+            "coding_harness.main.OpenAI",
+            return_value=mock.MagicMock(
+                models=mock.MagicMock(
+                    list=mock.Mock(
+                        return_value=mock.MagicMock(data=[SimpleNamespace(id="m")])
+                    )
+                )
+            ),
+        ),
+        mock.patch("coding_harness.main.run_agent", run_agent_mock),
+        mock.patch("coding_harness.main.session_path", return_value=None),
+        mock.patch("coding_harness.main.time.sleep"),
+    ):
+        main()
+    run_agent_mock.assert_not_called()
+    # No run happened; the session ended cleanly right after the command.
+    capsys.readouterr()
+
+
+def _run_init_command_typed_at_the_start_prompt(
+    monkeypatch, inputs=None, argv_extra=(), with_session=None
+):
+    """Run main() for ``/init`` (and friends) typed at the ``prompt:`` prompt.
+
+    The first ``input()`` answers the ``prompt:`` prompt with the given
+    lines (``inputs``, default ``["/init", ""]``); the follow-up ``> ``
+    prompt is answered the same way (its lines come after the
+    ``prompt:`` ones); a ``None`` answer (or EOFError) ends the follow-up
+    loop. Returns the recorded agent runs and the list of prompts shown.
+
+    The working directory is kept as-is (the autouse conftest fixture
+    gives every test its own tmp directory): a TASK.md written by the
+    test stays inside it, so the auto-run logic sees it.
+    """
+    runs = []
+    prompts = []
+    # The ``prompt:`` read is multi-line: an empty line ends it (the
+    # command is decoded from the first line).
+    lines = iter(inputs if inputs is not None else ["/init", ""])
+
+    def fake_input(prompt=""):
+        prompts.append(prompt)
+        try:
+            answer = next(lines)
+        except StopIteration:
+            raise EOFError
+        if answer is None:
+            raise EOFError
+        return answer
+
+    client = mock.MagicMock()
+    client.models.list.return_value = mock.MagicMock(
+        data=[SimpleNamespace(id="m", max_model_len=10)]
+    )
+    with (
+        mock.patch.object(
+            sys,
+            "argv",
+            ["coding_harness", "--model", "m", *argv_extra],
+        ),
+        mock.patch.object(sys, "stdin", _FakeStdin(is_tty=True)),
+        mock.patch("coding_harness.main.OpenAI", return_value=client),
+        mock.patch(
+            "coding_harness.main.run_agent",
+            side_effect=lambda *a, **kw: runs.append(list(a[2])),
+        ),
+        mock.patch("coding_harness.main.time.sleep"),
+        mock.patch("builtins.input", fake_input),
+        mock.patch("coding_harness.main.session_path", return_value=with_session),
+    ):
+        main()
+    return runs, prompts
+
+
+def test_main_init_typed_at_the_start_prompt(tmp_path, monkeypatch, capsys):
+    """``/init`` typed at the ``prompt:`` prompt is a command, not a prompt.
+
+    The unified command handling takes over: the AGENTS.md refresh
+    prompt is appended to a real conversation (system + user goal), the
+    prompt is displayed, and the agent runs with it - the literal
+    ``/init`` is never delivered to the model.
+    """
+    from coding_harness.main import INIT_PROMPT
+
+    runs, prompts = _run_init_command_typed_at_the_start_prompt(monkeypatch)
+    assert len(runs) == 1
+    assert runs[0][0]["role"] == "system"
+    assert {"role": "user", "content": INIT_PROMPT} in runs[0]
+    # The command itself was never delivered verbatim ...
+    assert not any(msg.get("content") == "/init" for msg in runs[0])
+    # ... and the prompt was shown to the user.
+    out = capsys.readouterr().out
+    assert "user (/init)" in out
+    # The session is interactive: the idle "> " prompt follows (the
+    # second "  " line is the multi-line reader's continuation prompt of
+    # the START_PROMPT read).
+    assert prompts[0].startswith("prompt")
+    assert any(p.startswith("> ") for p in prompts)
+
+
+def test_main_init_typed_at_the_start_prompt_with_task_md(
+    tmp_path, monkeypatch, capsys
+):
+    """TASK.md auto-runs right away: the ``prompt:`` prompt is never shown.
+
+    The startup ``prompt:`` prompt is only asked when the user has to
+    provide the prompt; with TASK.md the run starts immediately - so a
+    typed ``/init`` never even gets the chance to beat the auto-run
+    (the prompt is not shown at all).
+    """
+    from coding_harness.main import INIT_PROMPT
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "TASK.md").write_text("do it", encoding="utf-8")
+    # No session file: nothing interrupts the startup with the resume
+    # question. The scripted "/init" line is now consumed by the idle
+    # "> " follow-up prompt (the ``prompt:`` prompt is never shown), so
+    # the next answer (EOF) ends the session - after the /init run.
+    runs, prompts = _run_init_command_typed_at_the_start_prompt(
+        monkeypatch, inputs=["/init"], with_session=None
+    )
+    # The ``prompt:`` prompt was never asked: TASK.md ran immediately.
+    assert not any(p.startswith("prompt") for p in prompts)
+    assert any(p.startswith("> ") for p in prompts)
+    # The first run carried the TASK.md goal, not the /init prompt (the
+    # second run is the /init command itself, handled at the "> " prompt).
+    assert any(
+        msg.get("role") == "user" and "Implement TASK.md" in (msg.get("content") or "")
+        for msg in runs[0]
+    )
+    assert not any(msg.get("content") == INIT_PROMPT for msg in runs[0])
+
+
+def test_main_multiline_start_prompt_is_not_a_command(monkeypatch):
+    """A multi-line ``prompt:`` input is a regular prompt, never a command."""
+    runs, _ = _run_init_command_typed_at_the_start_prompt(
+        monkeypatch, inputs=["/init", "second line", ""]
+    )
+    assert len(runs) == 1
+    # The whole typed text became the user prompt (the command handling
+    # did not take over).
+    user = runs[0][1]["content"]
+    assert user.endswith("/init\nsecond line\n")
+
+
+def test_main_exit_typed_at_the_start_prompt_ends_without_a_run(monkeypatch):
+    """``/exit`` typed at the ``prompt:`` prompt ends the session at once."""
+    runs, prompts = _run_init_command_typed_at_the_start_prompt(
+        monkeypatch, inputs=["/exit"]
+    )
+    assert runs == []
+    # No idle prompt: the session ended right after the command (the
+    # "  " is the multi-line reader's continuation prompt of the
+    # START_PROMPT read).
+    assert prompts == ["prompt: ", "  "]
+
+
+def test_main_unknown_command_at_the_start_prompt_returns_to_the_prompt(
+    monkeypatch, capsys
+):
+    """An unknown command at the ``prompt:`` prompt reports and prompts again."""
+    runs, prompts = _run_init_command_typed_at_the_start_prompt(
+        monkeypatch, inputs=["/bogus", None]
+    )
+    assert runs == []
+    out = capsys.readouterr().out
+    assert "Unknown command '/bogus'" in out
+    # The session went back to the idle "> " prompt (the command was not
+    # delivered to the model).
+    assert any(p.startswith("> ") for p in prompts)
+
+
+def test_main_exit_command_from_prompt_line_with_exit_exits_cleanly(
+    tmp_path, monkeypatch, capsys
+):
+    """``--prompt "/exit" --exit`` ends without a run and without error.
+
+    Covers the ``/exit``-with-``--exit`` branch of the prompt command
+    dispatch (the session ends right there).
+    """
+    monkeypatch.chdir(tmp_path)
+    session = _write_session(tmp_path, [("user", "old goal")])
+    run_agent_mock = mock.Mock()
+    with (
+        mock.patch.object(
+            sys,
+            "argv",
+            ["coding_harness", "--model", "m", "--prompt", "/exit", "--exit"],
+        ),
+        mock.patch.object(sys, "stdin", _FakeStdin(is_tty=False)),
+        mock.patch(
+            "coding_harness.main.OpenAI",
+            return_value=mock.MagicMock(
+                models=mock.MagicMock(
+                    list=mock.Mock(
+                        return_value=mock.MagicMock(data=[SimpleNamespace(id="m")])
+                    )
+                )
+            ),
+        ),
+        mock.patch("coding_harness.main.run_agent", run_agent_mock),
+        mock.patch("coding_harness.main.session_path", return_value=session),
+        mock.patch("coding_harness.main.time.sleep"),
+    ):
+        main()
+    run_agent_mock.assert_not_called()
+    # A deliberate /exit is not an error: nothing on stderr.
+    assert capsys.readouterr().err == ""
+    # The clean exit removed the session file.
+    assert not os.path.exists(session)
+
+
+def test_main_unknown_command_from_prompt_line_exits_with_error(
+    tmp_path, monkeypatch, capsys
+):
+    """An unknown command with --exit is a fatal error, not a silent drop."""
+    monkeypatch.chdir(tmp_path)
+    run_agent_mock = mock.Mock()
+    with (
+        mock.patch.object(
+            sys,
+            "argv",
+            ["coding_harness", "--model", "m", "--prompt", "/bogus", "--exit"],
+        ),
+        mock.patch.object(sys, "stdin", _FakeStdin(is_tty=False)),
+        mock.patch(
+            "coding_harness.main.OpenAI",
+            return_value=mock.MagicMock(
+                models=mock.MagicMock(
+                    list=mock.Mock(
+                        return_value=mock.MagicMock(data=[SimpleNamespace(id="m")])
+                    )
+                )
+            ),
+        ),
+        mock.patch("coding_harness.main.run_agent", run_agent_mock),
+        mock.patch("coding_harness.main.session_path", return_value=None),
+        mock.patch("coding_harness.main.time.sleep"),
+        pytest.raises(SystemExit) as exc,
+    ):
+        main()
+    assert exc.value.code == 1
+    run_agent_mock.assert_not_called()
+    err = capsys.readouterr().err
+    assert "Unknown command '/bogus'" in err or "--exit" in err
+
+
+def test_main_unknown_command_from_prompt_line_returns_to_prompt(
+    tmp_path, monkeypatch, capsys
+):
+    """Interactively, an unknown --prompt command reports and prompts again."""
+    monkeypatch.chdir(tmp_path)
+    prompts = []
+
+    def fake_input(prompt=""):
+        prompts.append(prompt)
+        raise EOFError  # ends the follow-up loop right away
+
+    run_agent_mock = mock.Mock()
+    with (
+        mock.patch.object(
+            sys, "argv", ["coding_harness", "--model", "m", "--prompt", "/bogus"]
+        ),
+        mock.patch.object(sys, "stdin", _FakeStdin(is_tty=True)),
+        mock.patch(
+            "coding_harness.main.OpenAI",
+            return_value=mock.MagicMock(
+                models=mock.MagicMock(
+                    list=mock.Mock(
+                        return_value=mock.MagicMock(data=[SimpleNamespace(id="m")])
+                    )
+                )
+            ),
+        ),
+        mock.patch("coding_harness.main.run_agent", run_agent_mock),
+        mock.patch("coding_harness.main.session_path", return_value=None),
+        mock.patch("coding_harness.main.time.sleep"),
+        mock.patch("builtins.input", fake_input),
+    ):
+        main()
+    out = capsys.readouterr().out
+    assert "Unknown command '/bogus'" in out
+    # The unknown command was not delivered to the model ...
+    run_agent_mock.assert_not_called()
+    # ... and the session went back to the idle "> " prompt.
+    assert "> " in prompts
 
 
 def test_main_exit_command_at_the_interruption_prompt(tmp_path, monkeypatch):
@@ -2679,7 +3062,11 @@ def test_main_resume_declined_starts_fresh(monkeypatch):
 
 
 def test_main_resume_defaults_to_yes_with_exit(monkeypatch):
-    """--exit never blocks: the default answer resumes the session."""
+    """--exit never blocks: the resume question is not even asked.
+
+    The previous session is resumed without any question (a
+    non-interactive run can only continue an interrupted task).
+    """
     tmp_path = tempfile.mkdtemp()
     monkeypatch.chdir(tmp_path)
 
@@ -2688,7 +3075,7 @@ def test_main_resume_defaults_to_yes_with_exit(monkeypatch):
 
     def fake_input(prompt=""):
         asked.append(prompt)
-        return ""  # the empty answer takes the default
+        raise AssertionError("the resume question must not be asked with --exit")
 
     monkeypatch.setattr("builtins.input", fake_input)
     monkeypatch.setattr("sys.stdin", _FakeStdin(is_tty=True))
@@ -2697,9 +3084,7 @@ def test_main_resume_defaults_to_yes_with_exit(monkeypatch):
         models=[SimpleNamespace(id="m", max_model_len=10)],
         session_path_value=session,
     )
-    # The question was shown, but the (empty) answer takes the default: yes.
-    assert any("Resume previous session?" in prompt for prompt in asked)
-    assert "[Y/n]" in asked[0]
+    assert not any("Resume" in prompt for prompt in asked)
     # The resumed session ends with a clean exit: the file is deleted.
     assert not os.path.exists(session)
 
