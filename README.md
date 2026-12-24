@@ -61,7 +61,7 @@ python -m coding_harness --base-url http://localhost:8080/v1
 | `--model`         | first model of the proxy   | Model name to use. If not given, the first model provided by the proxy is used.                                                                                         |
 | `--prompt`        | —                          | Initial prompt for the agent. If not given, the agent asks for it interactively (when stdin is a terminal) or runs `TASK.md` if it exists.                               |
 | `--exit`          | `false`                    | Exit when the model has finished the task instead of asking for a follow-up prompt.                                                                                     |
-| `--step-timeout`  | `1800`                     | Cancel any agent step that takes longer than this many seconds. The cancellation is reported to the model and the run stops. Must be a positive number.                  |
+| `--step-timeout`  | `1800`                     | Cancel any agent step that takes longer than this many seconds - the deadline covers every blocking phase (waiting for the model, the stream, the compaction incl. its summarization calls). The cancellation is reported to the model and the run stops. Must be a positive number. |
 | `--max-context`   | model's `max_model_len`    | Maximum context window in tokens for client-side compaction. The effective limit is `min(given value, max_model_len)`; helps testing the compaction algorithm.           |
 
 ### Prompt selection

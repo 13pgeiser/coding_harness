@@ -22,13 +22,13 @@ deadline timer (:func:`read_lines_until_blank` with a ``deadline``),
 never by touching the caller's timeout logic.
 """
 
-import ctypes
 import signal
 import threading
 import time
 
 from coding_harness import ui
 from coding_harness.compaction import SessionLog
+from coding_harness.deadline import inject_exception
 
 # The prompt of the /init command: it asks the model to (re)create and
 # keep AGENTS.md up to date.
@@ -418,15 +418,4 @@ def inject_keyboard_interrupt(thread_id: int) -> bool:
     fires at the next bytecode boundary of the target thread. Returns
     True when the exception was injected.
     """
-    try:
-        count = ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            ctypes.c_long(thread_id), ctypes.py_object(KeyboardInterrupt)
-        )
-    except (OSError, AttributeError):
-        return False
-    if count == 0:
-        return False
-    if count > 1:
-        # Should not happen (one thread id), but undo the partial set.
-        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_long(thread_id), None)
-    return True
+    return inject_exception(thread_id, KeyboardInterrupt)

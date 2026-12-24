@@ -19,6 +19,7 @@ from coding_harness.compaction import (
     repair_tool_responses,
     replay_messages,
 )
+from coding_harness.deadline import DeadlineExceeded, deadline_guard
 from coding_harness.guard import LoopGuard
 from coding_harness.guard import tools_parameter as guard_tools_parameter
 from coding_harness.interrupt import (
@@ -135,67 +136,78 @@ def _stream_completion(
     reasoning_live = ui.LiveUpdate(ui.reasoning_panel)
     content_live: ui.LiveUpdate | None = None
 
-    stream = _iter_completion_stream(client, model, messages, tools_list)
+    # The whole stream is covered by the step deadline: the blocking
+    # wait for the first chunk (the proxy may stall there - the
+    # per-request CLIENT_TIMEOUT alone is not a watchdog) and the chunk
+    # loop alike. A passed deadline raises TimeoutError like the chunk
+    # check inside the loop, so the step is cancelled as usual.
     try:
-        for chunk in stream:
-            if deadline is not None and time.monotonic() > deadline:
-                raise TimeoutError("step timeout exceeded")
-            if interrupt is not None and not press_reported and interrupt.pending:
-                # The interrupt key was pressed: this step still runs to
-                # completion, but the run stops right after it so the
-                # queued follow-up can continue the conversation. The
-                # follow-up context is asked at the next safe point, not
-                # here (a prompt during the stream would tangle with the
-                # live output).
-                interrupted = True
-                press_reported = True
-                # Only in the interactive mode: with --exit (or a piped
-                # stdin) there is nobody to give more context to.
-                if interrupt_module.session_interactive():
-                    ui.CONSOLE.print(
-                        "[yellow]Interrupt queued: the run stops after "
-                        "this step.[/yellow]"
-                    )
-                if on_interrupt is not None:
-                    on_interrupt()
-            if chunk.usage is not None:
-                prompt_tokens = chunk.usage.prompt_tokens
-            for choice in chunk.choices or []:
-                delta = choice.delta
-                reasoning_delta = getattr(delta, "reasoning_content", None) or getattr(
-                    delta, "reasoning", None
-                )
-                if reasoning_delta:
-                    spinner.stop()
-                    reasoning += reasoning_delta
-                    reasoning_live.update(reasoning)
-                if delta.content:
-                    spinner.stop()
-                    reasoning_live.stop()
-                    if content_live is None:
-                        content_live = ui.LiveUpdate(
-                            lambda text: ui.message_panel(text)
+        with deadline_guard(deadline):
+            stream = _iter_completion_stream(client, model, messages, tools_list)
+            for chunk in stream:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("step timeout exceeded")
+                if interrupt is not None and not press_reported and interrupt.pending:
+                    # The interrupt key was pressed: this step still runs to
+                    # completion, but the run stops right after it so the
+                    # queued follow-up can continue the conversation. The
+                    # follow-up context is asked at the next safe point, not
+                    # here (a prompt during the stream would tangle with the
+                    # live output).
+                    interrupted = True
+                    press_reported = True
+                    # Only in the interactive mode: with --exit (or a piped
+                    # stdin) there is nobody to give more context to.
+                    if interrupt_module.session_interactive():
+                        ui.CONSOLE.print(
+                            "[yellow]Interrupt queued: the run stops after "
+                            "this step.[/yellow]"
                         )
-                    content += delta.content
-                    content_live.update(content)
-                for fragment in delta.tool_calls or []:
-                    spinner.stop()
-                    entry = tool_calls.setdefault(
-                        fragment.index,
-                        {
-                            "id": "",
-                            "type": "function",
-                            "function": {"name": "", "arguments": ""},
-                        },
-                    )
-                    if fragment.id:
-                        entry["id"] = fragment.id
-                    function = fragment.function
-                    if function is not None:
-                        if function.name:
-                            entry["function"]["name"] += function.name
-                        if function.arguments:
-                            entry["function"]["arguments"] += function.arguments
+                    if on_interrupt is not None:
+                        on_interrupt()
+                if chunk.usage is not None:
+                    prompt_tokens = chunk.usage.prompt_tokens
+                for choice in chunk.choices or []:
+                    delta = choice.delta
+                    reasoning_delta = getattr(
+                        delta, "reasoning_content", None
+                    ) or getattr(delta, "reasoning", None)
+                    if reasoning_delta:
+                        spinner.stop()
+                        reasoning += reasoning_delta
+                        reasoning_live.update(reasoning)
+                    if delta.content:
+                        spinner.stop()
+                        reasoning_live.stop()
+                        if content_live is None:
+                            content_live = ui.LiveUpdate(
+                                lambda text: ui.message_panel(text)
+                            )
+                        content += delta.content
+                        content_live.update(content)
+                    for fragment in delta.tool_calls or []:
+                        spinner.stop()
+                        entry = tool_calls.setdefault(
+                            fragment.index,
+                            {
+                                "id": "",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            },
+                        )
+                        if fragment.id:
+                            entry["id"] = fragment.id
+                        function = fragment.function
+                        if function is not None:
+                            if function.name:
+                                entry["function"]["name"] += function.name
+                            if function.arguments:
+                                entry["function"]["arguments"] += function.arguments
+    except DeadlineExceeded as exc:
+        # The blocking stream (the wait for the first chunk included) ran
+        # past the step deadline: the step is cancelled like any other
+        # step timeout.
+        raise TimeoutError("step timeout exceeded") from exc
     finally:
         spinner.stop()
         reasoning_live.stop()
@@ -540,21 +552,53 @@ def run_agent(
             # No proxy value yet: the local estimate of the whole history
             # feeds both the context counter and the compaction check.
             estimate = estimate_tokens(messages)
-        if (
-            compactor is not None
-            and len(messages) > 1
-            and compactor.compact(
-                messages,
-                estimate,
-                on_summary=_show_summary,
-                on_start=_compact_started,
+        compaction_cancelled = False
+        try:
+            if (
+                compactor is not None
+                and len(messages) > 1
+                # The compaction runs under the step deadline: its pruning
+                # and (chunked) summarization calls are blocking LLM
+                # requests too, so the watchdog must cover them - a wedged
+                # proxy during compaction used to hang the run forever.
+                and compactor.compact(
+                    messages,
+                    estimate,
+                    on_summary=_show_summary,
+                    on_start=_compact_started,
+                    deadline=deadline,
+                )
+            ):
+                # We restart "fresh": the loop-detection windows are cleared.
+                if loop_guard is not None:
+                    loop_guard.reset()
+                # The compacted history can be measured locally right away.
+                estimate = estimate_tokens(messages)
+        except DeadlineExceeded:
+            # The compaction ran past the step deadline: the step is
+            # cancelled like any other step timeout (the history is kept
+            # untouched - the cancelled summarization changed nothing).
+            compaction_cancelled = True
+        if compaction_cancelled:
+            duration = time.monotonic() - step_start
+            message = (
+                f"Step {step} exceeded the step timeout of "
+                f"{step_timeout:.0f}s during compaction and was cancelled "
+                f"after {duration:.1f}s."
             )
-        ):
-            # We restart "fresh": the loop-detection windows are cleared.
-            if loop_guard is not None:
-                loop_guard.reset()
-            # The compacted history can be measured locally right away.
-            estimate = estimate_tokens(messages)
+            ui.CONSOLE.print(ui.error_panel(message, f"Step {step}"))
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Step {step} was cancelled because the context "
+                        f"compaction exceeded the step timeout of "
+                        f"{step_timeout:.0f}s. Continue the task, e.g. with "
+                        "shorter steps."
+                    ),
+                }
+            )
+            return
         context_tokens = estimate
 
         title = f"Step {step}"

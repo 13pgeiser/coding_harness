@@ -137,16 +137,30 @@ the token budget (`coding_harness/compaction.py`):
 - **Prune first**: heavy tool outputs (> `HEAVY_TOOL_TOKENS` = 1024) in
   the older messages are truncated (head + tail kept) before any LLM
   summarization is spent.
+- **Recent-slice pruning**: when the history is still over budget after
+  that pass (the older messages were pruned to their floor) and the
+  recent slice itself carries the weight, the recent tool outputs are
+  shrunk iteratively — oldest first, starting above
+  `HEAVY_RECENT_TOOL_TOKENS` (8192, a much larger threshold: recent
+  outputs are kept verbatim) — until the history fits or nothing above
+  the threshold is left. Without this, a huge recent output (a whole
+  file read) pins the history over the budget forever and the
+  compaction loops (prune nothing → summarize → still over budget).
+  The event is logged with `recent_slice: true`.
 - **Summarize**: if the history is still too large, the middle slice of
   older turns is sent to the local model in a separate, stateless
   completion call (`temperature=0.0`) using `COMPACTION_SYSTEM_PROMPT`
   and merged with the previous checkpoint (rolling updates), producing a
   structured markdown checkpoint. The transcript sent for summarization
   truncates heavy messages and tool-call arguments, so it can never
-  exceed the model's context by itself. The call is retried on transient
-  failures; if it fails permanently (or returns an empty checkpoint), the
-  history and the previous checkpoint are kept untouched. The history
-  becomes `[system_prompt, initial_goal, summary_message, *recent_messages]`.
+  exceed the model's context by itself. The rolling previous checkpoint
+  is bounded too (`CHECKPOINT_SHARE` of the call's budget, head-first
+  truncated), so a checkpoint grown by many compactions can never push
+  the transcript of the next chunk out of the call's budget. The call is
+  retried on transient failures; if it fails permanently (or returns an
+  empty checkpoint), the history and the previous checkpoint are kept
+  untouched. The history becomes
+  `[system_prompt, initial_goal, summary_message, *recent_messages]`.
 - **Session log**: every conversation message is appended to
   `.coding_harness_session.jsonl` in the working directory (one JSON
   line per event, tagged by `type`, appended with a single `write` +
@@ -195,7 +209,16 @@ run leaves it behind for the next start.
 
 - Every agent step is cancelled when it exceeds `--step-timeout`
   (default 1800s); the cancellation is reported to the model and the agent
-  stops that run.
+  stops that run. The deadline is a **true watchdog for every blocking
+  phase** of a step (`coding_harness/deadline.py`): the wait for the
+  first stream chunk (a wedged proxy can stall there — the per-request
+  `CLIENT_TIMEOUT` alone is not a watchdog), the chunk loop itself, and
+  the context compaction (its pruning and the blocking, possibly
+  chunked, summarization calls). A passed deadline is never retried
+  (`retry.py` re-raises it) and cancels the step like any other
+  timeout; a compaction cancelled by the deadline keeps the history
+  untouched. Where no signal is available (a non-main thread, Windows)
+  a watchdog thread injects the exception instead (best effort).
 - `run_shell` starts the command in its own process group and SIGKILLs the
   whole group on timeout (`SHELL_TIMEOUT`, default 240s), so no dangling
   processes are left; partial output and non-zero exit codes are reported.
@@ -210,7 +233,8 @@ run leaves it behind for the next start.
   instead of a traceback; the same applies to an unreachable proxy at
   startup.
 - The OpenAI client has a connection/read timeout (`CLIENT_TIMEOUT` =
-  60s), so a wedged proxy cannot hang the run indefinitely.
+  60s), so a wedged proxy cannot hang a single read indefinitely; the
+  step deadline (`--step-timeout`) is the watchdog for the whole step.
 - `--step-timeout` must be a positive number; invalid values are rejected
   at startup.
 - Tool output fed back to the model is capped at `MAX_TOOL_TOKEN` (16384)

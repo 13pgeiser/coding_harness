@@ -33,12 +33,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 from collections.abc import Iterator
 from typing import Any
 
 from coding_harness.atomic import write_atomic
+from coding_harness.deadline import DeadlineExceeded, deadline_guard
 from coding_harness.retry import retry_request as _retry_request
 from coding_harness.tokens import count_tokens, truncate_text
 
@@ -50,6 +52,12 @@ MIN_REMAINING_TOKENS = 24000
 KEEP_RECENT_MESSAGES = 4
 # Token threshold per message above which it counts as "heavy".
 HEAVY_TOOL_TOKENS = 1024
+# Tool-output threshold of the *iterative* pruning of a too-large recent
+# slice: a much larger threshold than HEAVY_TOOL_TOKENS, because the
+# recent messages are kept verbatim - only outputs too big for the
+# context window (like a huge file read) are sacrificed, and only when
+# pruning the older messages alone cannot bring the history into budget.
+HEAVY_RECENT_TOOL_TOKENS = 8192
 # Head and tail kept when a heavy old tool output is pruned.
 PRUNE_HEAD_TOKENS = 256
 PRUNE_TAIL_TOKENS = 256
@@ -61,6 +69,14 @@ TRANSCRIPT_MESSAGE_TOKENS = 4096
 # window (a huge middle slice is summarized in chunks instead). When no
 # context window is known, a conservative default budget is used.
 TRANSCRIPT_TOKEN_BUDGET = 16384
+# Share of the summarization call's token budget the rolling previous
+# checkpoint may take: above it the checkpoint is compacted head-first
+# so the transcript of the next chunk still fits the call's budget.
+CHECKPOINT_SHARE = 0.2
+# Hard cap of the previous checkpoint fed into a summarization call
+# (head-first truncation when even CHECKPOINT_SHARE of the budget does
+# not fit it): a rolling checkpoint can never grow the call beyond it.
+MAX_SUMMARY_TOKENS = 8192
 DEFAULT_TRANSCRIPT_BUDGET = TRANSCRIPT_TOKEN_BUDGET
 # Placeholder used by guard.prune_context (single source of truth: guard
 # imports it, so guard-pruned outputs are still recognized below).
@@ -196,12 +212,16 @@ def safe_boundary(messages: list, boundary: int) -> int:
 # --- pruning heavy tool outputs ----------------------------------------------------
 
 
-def prune_tool_outputs(messages: list, upto: int) -> int:
+def prune_tool_outputs(
+    messages: list,
+    upto: int,
+    threshold: int = HEAVY_TOOL_TOKENS,
+) -> int:
     """Truncate heavy tool outputs in ``messages[:upto]`` in place.
 
     Only messages that are neither already pruned nor placeholder-pruned
-    are touched; short outputs are left alone. Returns the number of
-    messages that were pruned.
+    are touched; outputs at or below ``threshold`` tokens are left alone.
+    Returns the number of messages that were pruned.
     """
     pruned = 0
     for message in messages[:upto]:
@@ -212,11 +232,45 @@ def prune_tool_outputs(messages: list, upto: int) -> int:
             continue
         if PRUNED_MARKER in content or content == PRUNED_PLACEHOLDER:
             continue
-        if count_tokens(content) <= HEAVY_TOOL_TOKENS:
+        if count_tokens(content) <= threshold:
             continue
         message["content"] = truncate_text(
-            content, HEAVY_TOOL_TOKENS, PRUNE_HEAD_TOKENS, PRUNE_TAIL_TOKENS
+            content, threshold, PRUNE_HEAD_TOKENS, PRUNE_TAIL_TOKENS
         )
+        pruned += 1
+    return pruned
+
+
+def max_tool_tokens(messages: list, upto: int) -> int:
+    """Largest tool-output token count in ``messages[:upto]`` (0 when none)."""
+    biggest = 0
+    for message in messages[:upto]:
+        if not (isinstance(message, dict) and message.get("role") == "tool"):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            biggest = max(biggest, count_tokens(content))
+    return biggest
+
+
+def _prune_pass(messages: list, upto: int, threshold: int, head: int, tail: int) -> int:
+    """One truncation pass over the tool outputs below ``threshold``.
+
+    Unlike :func:`prune_tool_outputs` this pass respects the
+    ``PRUNED_MARKER`` of an earlier pass (it re-truncates its result
+    further instead of skipping it), so the iterative pruning can shrink
+    an already pruned output again.
+    """
+    pruned = 0
+    for message in messages[:upto]:
+        if not (isinstance(message, dict) and message.get("role") == "tool"):
+            continue
+        content = message.get("content")
+        if not isinstance(content, str) or content == PRUNED_PLACEHOLDER:
+            continue
+        if count_tokens(content) <= threshold:
+            continue
+        message["content"] = truncate_text(content, threshold, head, tail)
         pruned += 1
     return pruned
 
@@ -237,6 +291,22 @@ def summarization_budget(max_context: int | None) -> int:
         return DEFAULT_TRANSCRIPT_BUDGET
     # At least a minimal chunk for tiny windows.
     return max(1024, max_context // 4)
+
+
+def checkpoint_share(budget: int) -> int:
+    """Tokens the previous checkpoint may take in one call's payload."""
+    return max(256, int(budget * CHECKPOINT_SHARE))
+
+
+def _truncate_tokens(text: str, max_tokens: int) -> str:
+    """Head-first truncation of ``text`` to ``max_tokens`` tokens.
+
+    Used for the rolling previous checkpoint, whose size must stay
+    bounded no matter how many compactions chained onto it.
+    """
+    if count_tokens(text) <= max_tokens:
+        return text
+    return truncate_text(text, max_tokens, max_tokens - 256, 256)
 
 
 def _transcript_line(message: dict) -> str:
@@ -274,23 +344,29 @@ def transcript_of(messages: list) -> str:
 
 
 def _checkpoint_call(
-    client, model: str, previous_summary: str | None, transcript: str
+    client, model: str, previous_summary: str | None, transcript: str, deadline=None
 ) -> str | None:
-    """One stateless checkpoint call (no retries of its own)."""
+    """One stateless checkpoint call (no retries of its own).
+
+    The call runs under ``deadline`` (the step's timeout): a blocking
+    summarization request must never stall the run - the step watchdog
+    covers every phase of a step, not only the streaming loop.
+    """
     user_payload = (
         "### PREVIOUS CHECKPOINT:\n"
         f"{previous_summary or 'None (First compaction)'}\n\n"
         "### NEW CONVERSATION TURNS TO MERGE:\n"
         f"{transcript}"
     )
-    response = client.chat.completions.create(
-        model=model,
-        temperature=0.0,  # deterministic: prevent creative drift
-        messages=[
-            {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
-            {"role": "user", "content": user_payload},
-        ],
-    )
+    with deadline_guard(deadline):
+        response = client.chat.completions.create(
+            model=model,
+            temperature=0.0,  # deterministic: prevent creative drift
+            messages=[
+                {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
+                {"role": "user", "content": user_payload},
+            ],
+        )
     message = response.choices[0].message
     content = getattr(message, "content", None)
     return content if isinstance(content, str) else ""
@@ -313,6 +389,12 @@ def _chunked_transcript(messages: list, budget: int) -> list[str]:
             chunks.append(current)
             current = []
             size = 0
+        if size + line_tokens > budget:
+            # An oversized line on its own (it starts a fresh chunk):
+            # sending it alone keeps the message whole - splitting it
+            # would cut a tool call in half.
+            chunks.append([line])
+            continue
         current.append(line)
         size += line_tokens
     if current:
@@ -326,6 +408,7 @@ def update_checkpoint(
     previous_summary: str | None,
     new_turns: list,
     max_context: int | None = None,
+    deadline: float | None = None,
 ) -> str | None:
     """Merge the previous checkpoint with new turns via stateless calls.
 
@@ -335,25 +418,54 @@ def update_checkpoint(
     window is summarized in chunks: each chunk merges into the checkpoint
     of the previous one, so no single call ever exceeds the window
     (``max_context``, the context limit of the model; without it a
-    conservative default budget is used).
+    conservative default budget is used). The rolling checkpoint is
+    bounded (``checkpoint_share`` of the call's budget, head-first
+    truncated), so a checkpoint grown by many compactions can never push
+    the transcript of the next chunk out of the call's budget.
+
+    ``deadline`` (a ``time.monotonic()`` value) bounds every blocking
+    call: when it passes, :exc:`~coding_harness.deadline.DeadlineExceeded`
+    is raised (the caller - the step - reports the cancellation; the
+    history is kept untouched).
 
     Returns the updated checkpoint markdown (empty for an empty reply),
     or None when a call failed permanently (after the retries): a
     transient proxy failure must not crash the whole run.
     """
     budget = summarization_budget(max_context)
+    # The transcript budget leaves room for the checkpoint share too (the
+    # rolling previous checkpoint rides along in the same payload), so a
+    # chunk is sized for the whole payload: the call never exceeds it.
+    # A single transcript line too heavy for one chunk is sent alone as
+    # its own chunk (see _chunked_transcript), so no message is ever
+    # split across chunks.
+    #
+    # The chunk budget is the *full* call budget (not the reduced one):
+    # an oversized line is sent alone anyway, and reducing the budget
+    # would split a line that still fits the call - the payload budget
+    # (system + checkpoint share + transcript share) is what bounds it.
     chunks = _chunked_transcript(new_turns, budget) or [""]
+    summary_limit = min(checkpoint_share(budget), MAX_SUMMARY_TOKENS)
     # The first chunk merges the previous checkpoint (rolling update);
     # later chunks chain onto the checkpoint of the chunk before them.
     summary = previous_summary
     for chunk in chunks:
         previous = summary  # bind the rolling checkpoint for the lambda
+        if previous and count_tokens(previous) > summary_limit:
+            # A rolling checkpoint grown beyond the share: compact it
+            # head-first so the next call's transcript still fits.
+            previous = _truncate_tokens(previous, summary_limit)
 
         def _call(chunk: str = chunk, previous: str | None = previous) -> str | None:
-            return _checkpoint_call(client, model, previous, chunk)
+            return _checkpoint_call(client, model, previous, chunk, deadline)
 
         try:
             summary = _retry_request(_call)
+        except DeadlineExceeded:
+            # The step deadline passed: not a transient failure - the
+            # exception propagates so the caller cancels the step (the
+            # history is kept untouched).
+            raise
         except Exception:  # noqa: BLE001 - any request failure is retried
             return None
     return summary
@@ -604,6 +716,7 @@ class Compactor:
         prompt_tokens: int | None = None,
         on_summary=None,
         on_start=None,
+        deadline: float | None = None,
     ) -> bool:
         """Compact ``messages`` regardless of the budget (the ``/compact``
         command).
@@ -614,9 +727,17 @@ class Compactor:
         role here. ``on_start`` (optional) is called when the compaction
         really begins (the no-op cases never fire it), so the UI can show
         a progress message while the potentially long work runs.
+        ``deadline`` (optional, a ``time.monotonic()`` value) bounds the
+        blocking summarization calls; when it passes the run is not
+        stalled (see :func:`update_checkpoint`).
         """
         return self._compact(
-            messages, prompt_tokens, on_summary, force=True, on_start=on_start
+            messages,
+            prompt_tokens,
+            on_summary,
+            force=True,
+            on_start=on_start,
+            deadline=deadline,
         )
 
     def compact(
@@ -625,6 +746,7 @@ class Compactor:
         prompt_tokens: int | None = None,
         on_summary=None,
         on_start=None,
+        deadline: float | None = None,
     ) -> bool:
         """Compact ``messages`` in place if the budget is exceeded.
 
@@ -634,10 +756,35 @@ class Compactor:
         checkpoint markdown so the UI can display it; ``on_start``
         (optional) is called when the compaction really begins, so the
         UI can show a progress message during the (potentially long) work.
+        ``deadline`` (optional, a ``time.monotonic()`` value) bounds the
+        blocking summarization calls; when it passes the run is not
+        stalled (see :func:`update_checkpoint`).
         """
         return self._compact(
-            messages, prompt_tokens, on_summary, force=False, on_start=on_start
+            messages,
+            prompt_tokens,
+            on_summary,
+            force=False,
+            on_start=on_start,
+            deadline=deadline,
         )
+
+    def _recent_target(self, messages: list, local_after: int) -> int:
+        """Recent-slice token target for the iterative recent pruning.
+
+        When the whole history (after the older-messages pruning) still
+        does not fit the budget - and the middle slice was already
+        pruned to its floor, so pruning it further is a no-op - the only
+        context left to shrink is the recent slice itself. Its outputs
+        are then shrunk iteratively (oldest first) until the local
+        estimate fits or nothing above ``HEAVY_RECENT_TOOL_TOKENS`` is
+        left to prune. Without a known window the history is kept
+        verbatim (there is no budget to satisfy).
+        """
+        if not self.max_context or not self.should_compact(local_after):
+            return 0
+        target = local_after - max(0, local_after - self.max_context)
+        return max(0, math.ceil(target * 0.95))
 
     def _compact(
         self,
@@ -646,6 +793,7 @@ class Compactor:
         on_summary=None,
         force: bool = False,
         on_start=None,
+        deadline: float | None = None,
     ) -> bool:
         """The shared compaction body (see :meth:`compact`/:meth:`force_compact`).
 
@@ -726,13 +874,66 @@ class Compactor:
             return pruned > 0
         tokens = max(estimated, local_after)
 
+        # The history is still over budget after the first pruning pass.
+        # When the recent slice itself carries the weight (the middle was
+        # already pruned to its floor, so the next pass prunes nothing
+        # new), the recent tool outputs are shrunk iteratively - oldest
+        # first, above a much larger threshold - so a huge recent output
+        # (a whole file read) cannot pin the history over the budget
+        # forever: without this the compaction loops (prune nothing ->
+        # summarize -> the recent slice alone still exceeds the window).
+        recent_pruned = 0
+        recent_target = self._recent_target(messages, local_after)
+        if recent_target > 0:
+            threshold = HEAVY_RECENT_TOOL_TOKENS
+            head = max(64, PRUNE_HEAD_TOKENS)
+            tail = max(64, PRUNE_TAIL_TOKENS)
+            while estimate_tokens(messages) > recent_target:
+                if max_tool_tokens(messages, len(messages)) <= threshold:
+                    break  # nothing above the threshold is left to shrink
+                _prune_pass(messages, len(messages), threshold, head, tail)
+                recent_pruned += 1
+                threshold = max(64, int(threshold * 0.75))
+                head = max(64, int(head * 0.75))
+                tail = max(64, int(tail * 0.75))
+            if self.session_log is not None and recent_pruned:
+                self.session_log.append(
+                    {
+                        "type": "prune",
+                        "tool_outputs_pruned": recent_pruned,
+                        "messages_scanned": len(messages),
+                        "recent_slice": True,
+                    }
+                )
+            local_after = estimate_tokens(messages)
+            if prompt_tokens is not None:
+                overhead = prompt_tokens - local_before
+                limit = self.max_context or 0
+                if limit and overhead <= limit // 2:
+                    estimated = prompt_tokens - (local_before - local_after)
+            tokens = max(estimated, local_after)
+            # The recent pruning brought the history back into budget:
+            # the history fits now, no summarization needed (a forced
+            # compaction always continues to summarize).
+            if (
+                not force
+                and not self.should_compact(estimated)
+                and not self.should_compact(local_after)
+            ):
+                return pruned > 0 or recent_pruned > 0
+
         # Summarize the middle slice (everything before the recent messages,
         # after the protected head). The summarization call itself must fit
         # the model's context window, so a huge slice is summarized in
         # chunks (rolling updates), never in one oversized request.
         middle = messages[boundary:recent_start]
         summary = update_checkpoint(
-            self.client, self.model, self.previous_summary, middle, self.max_context
+            self.client,
+            self.model,
+            self.previous_summary,
+            middle,
+            self.max_context,
+            deadline,
         )
         if summary is None or not summary.strip():
             # The summarization failed permanently (None) or came back

@@ -6,6 +6,7 @@ import os
 import runpy
 import sys
 import tempfile
+import time
 from collections import deque
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
@@ -3875,3 +3876,68 @@ def test_main_arms_listener_around_the_run(tmp_path, monkeypatch):
     # loop disarms once before input() and once more after it - then
     # stopped at exit.
     assert states == ["arm", "disarm", "disarm", "stop"]
+
+
+# --- the step deadline is a true watchdog for every phase -------------------
+
+
+def test_stream_open_is_covered_by_the_step_deadline(capsys):
+    """The blocking wait for the first chunk honours the step deadline.
+
+    The proxy may stall before the first chunk arrives (the per-request
+    CLIENT_TIMEOUT alone is not a watchdog); the deadline guard covers
+    the stream open like the chunk loop, so the step is cancelled.
+    """
+
+    def open_stream(**kwargs):
+        time.sleep(2.0)  # blocks past the deadline
+        return iter([])
+
+    client = mock.MagicMock()
+    client.chat.completions.create.side_effect = open_stream
+    messages = [{"role": "user", "content": "task"}]
+    with (
+        mock.patch.object(ui.CONSOLE, "print"),
+        mock.patch.object(ui, "ElapsedSpinner"),
+        pytest.raises(TimeoutError, match="step timeout"),
+    ):
+        _stream_completion(client, "m", messages, deadline=time.monotonic() + 0.1)
+
+
+def test_run_agent_cancels_step_when_compaction_exceeds_deadline(capsys):
+    """A compaction that overruns the step deadline cancels the step.
+
+    The compaction (pruning + the blocking summarization calls) runs
+    under the step deadline: a wedged proxy during compaction must not
+    hang the run - the step is cancelled like any other timeout and the
+    history is kept untouched.
+    """
+    from coding_harness.deadline import DeadlineExceeded
+
+    def compact(*args, **kwargs):
+        raise DeadlineExceeded("compaction ran past the deadline")
+
+    client = mock.MagicMock()
+    compactor = mock.MagicMock()
+    compactor.compact.side_effect = compact
+    # Two messages: run_agent only compacts histories longer than one.
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+    ]
+    with (
+        mock.patch.object(ui.CONSOLE, "print"),
+        mock.patch.object(ui, "ElapsedSpinner"),
+    ):
+        run_agent(
+            client,
+            "m",
+            messages,
+            max_context=1000,
+            step_timeout=5.0,
+            compactor=compactor,
+        )
+    # The cancellation was fed back and the run stopped: no model call.
+    assert client.chat.completions.create.call_count == 0
+    assert messages[-1]["role"] == "user"
+    assert "compaction exceeded the step timeout" in messages[-1]["content"]

@@ -2,9 +2,11 @@
 
 import json
 import os
+import time
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 from conftest import fake_client, fake_completion
 from conftest import make_msg as msg
 from conftest import make_tool_call as tool_call
@@ -16,6 +18,7 @@ from coding_harness.compaction import (
     DEFAULT_TRANSCRIPT_BUDGET,
     Compactor,
     SessionLog,
+    checkpoint_share,
     current_tokens,
     estimate_tokens,
     maybe_compact,
@@ -30,6 +33,7 @@ from coding_harness.compaction import (
     truncate_text,
     update_checkpoint,
 )
+from coding_harness.tokens import count_tokens
 
 # --- helpers ------------------------------------------------------------------
 
@@ -1168,3 +1172,242 @@ def test_compact_inconsistent_proxy_falls_back_to_local(tmp_path):
     # check, so pruning alone suffices.
     assert c.compact(messages, proxy) is True
     assert calls == []
+
+
+# --- regression: the compaction loop of the failing session ---------------------
+
+
+def test_compact_prunes_huge_recent_output_when_still_over_budget(tmp_path):
+    """Regression of the failing session (the compaction loop).
+
+    The recent slice carried the weight: a huge recent tool output (a
+    whole file read) kept the history over the budget while the older
+    messages were already pruned to their floor - every compaction pruned
+    nothing new and the loop never ended. The iterative recent pruning
+    must shrink it (above a much larger threshold) so the history fits.
+    """
+    c = make_compactor(tmp_path, max_context=16384, min_remaining=2000)
+    huge = "y" * 60000  # ~15000 tokens: above HEAVY_RECENT_TOOL_TOKENS
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", None, tool_calls=[tool_call("a0")]),
+        msg("tool", "small", tool_call_id="a0"),
+        msg("assistant", "mid"),
+        msg("user", "r1"),
+        msg("assistant", None, tool_calls=[tool_call("b0")]),
+        msg("tool", huge, tool_call_id="b0"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    calls = []
+    c.client.chat.completions.create.side_effect = lambda **kw: calls.append(kw)
+    # Over budget (the proxy value is the local estimate + an overhead):
+    # the compaction triggers.
+    assert c.compact(messages, estimate_tokens(messages) + 1000) is True
+    # The huge recent output was pruned: no LLM call was needed.
+    assert calls == [], "the recent pruning must replace the summarization"
+    assert count_tokens(messages[7]["content"]) <= compaction.HEAVY_RECENT_TOOL_TOKENS
+    assert compaction.PRUNED_MARKER in messages[7]["content"]
+    # The history fits the budget now.
+    assert not c.should_compact(estimate_tokens(messages))
+
+
+def test_compact_recent_pruning_keeps_small_recent_outputs(tmp_path):
+    """The recent pruning never touches outputs below the large threshold."""
+    c = make_compactor(tmp_path, max_context=262144)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", None, tool_calls=[tool_call("a0")]),
+        msg("tool", heavy(), tool_call_id="a0"),
+        msg("assistant", "mid"),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+        msg("tool", "z" * 4000, tool_call_id="r1"),  # ~1000 tokens: kept
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    before = messages[7]["content"]
+    c.client.chat.completions.create.side_effect = lambda **kw: fake_completion("ck")
+    assert c.compact(messages, 10**6) is True
+    # The ~1000-token recent output survived the recent pruning.
+    assert messages[7]["content"] == before
+
+
+def test_compact_summarizes_when_recent_pruning_cannot_fit(tmp_path):
+    """When even the recent pruning cannot reach the budget, the
+    summarization still runs (the recent outputs stay pruned)."""
+    c = make_compactor(tmp_path, max_context=4096, min_remaining=5)
+    huge = "y" * 40000  # ~10000 tokens
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", None, tool_calls=[tool_call("a0")]),
+        msg("tool", "small", tool_call_id="a0"),
+        msg("assistant", "mid"),
+        msg("assistant", None, tool_calls=[tool_call("b0")]),
+        msg("tool", huge, tool_call_id="b0"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+    ]
+    assert c.compact(messages, 10**6) is True
+    # The huge recent output was shrunk...
+    assert count_tokens(messages[6]["content"]) <= compaction.HEAVY_RECENT_TOOL_TOKENS
+    # ...and the middle was summarized into a checkpoint anyway.
+    assert any(
+        "compacted into this checkpoint" in str(m.get("content")) for m in messages
+    )
+
+
+def test_compact_recent_pruning_without_max_context_is_a_noop(tmp_path):
+    """Without a known window the recent pruning stays inactive.
+
+    (Without a window there is no budget to satisfy, so the recent
+    pruning - the only thing that ever prunes recent messages - does
+    nothing; the regular heavy-output pruning of the *older* messages
+    still applies, as always.)
+    """
+    c = make_compactor(tmp_path, max_context=None, keep_recent=6)
+    huge = "y" * 40000
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", "mid"),
+        msg("assistant", None, tool_calls=[tool_call("a0")]),
+        msg("tool", huge, tool_call_id="a0"),
+        msg("assistant", "r2"),
+        msg("tool", "z" * 4000, tool_call_id="r1"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+        msg("user", "r5"),
+        msg("assistant", "r6"),
+    ]
+    # With keep_recent=6 the recent slice starts at index 5, so index 6
+    # (a ~2000-token tool output, above the regular heavy threshold) is
+    # a *recent* message: the regular pruning must not touch it and the
+    # recent pruning stays inactive without a known window.
+    before = messages[6]["content"]
+    c.client.chat.completions.create.side_effect = lambda **kw: fake_completion("ck")
+    # A forced compaction: the budget check is skipped, but without a
+    # known window no message is ever pruned by the recent pruning.
+    assert c.force_compact(messages) is True
+    # The recent output survived verbatim.
+    assert any(m.get("content") == before for m in messages if m["role"] == "tool")
+
+
+def test_recent_prune_is_logged(tmp_path):
+    """The recent-slice pruning is logged (with its marker)."""
+    c = make_compactor(tmp_path, max_context=16384, min_remaining=2000)
+    huge = "y" * 60000
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", None, tool_calls=[tool_call("a0")]),
+        msg("tool", "small", tool_call_id="a0"),
+        msg("assistant", "mid"),
+        msg("user", "r1"),
+        msg("assistant", None, tool_calls=[tool_call("b0")]),
+        msg("tool", huge, tool_call_id="b0"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    calls = []
+    c.client.chat.completions.create.side_effect = lambda **kw: calls.append(kw)
+    # Over budget: the recent pruning shrinks the huge output and the
+    # history fits without any LLM call (the prune event is logged).
+    assert c.compact(messages, estimate_tokens(messages) + 1000) is True
+    events = c.session_log.events()
+    assert any(e.get("type") == "prune" and e.get("recent_slice") for e in events)
+
+
+# --- the deadline covers the summarization calls ---------------------------------
+
+
+def test_checkpoint_call_runs_under_the_deadline(monkeypatch):
+    """A blocking summarization call is aborted by the step deadline.
+
+    The retry policy would swallow a single attempt, so the failing call
+    is the only one (the retry is replaced by a direct call): the
+    deadline exception must surface.
+    """
+    from coding_harness.deadline import DeadlineExceeded
+
+    calls = []
+
+    def create(**kwargs):
+        calls.append(1)
+        time.sleep(2.0)  # blocks past the deadline
+        return fake_completion("checkpoint")
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    # The retry is replaced by a direct call, so the single failing
+    # attempt is the one the deadline must catch.
+    monkeypatch.setattr("coding_harness.compaction._retry_request", lambda fn: fn())
+    with pytest.raises(DeadlineExceeded):
+        update_checkpoint(
+            client,
+            "m",
+            None,
+            [msg("assistant", "x" * 20000)],
+            8192,
+            deadline=time.monotonic() + 0.1,
+        )
+    assert len(calls) == 1
+
+
+def test_update_checkpoint_bounded_rolling_checkpoint():
+    """A rolling checkpoint grown beyond the share is compacted
+    head-first so the next call's transcript still fits."""
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs["messages"][1]["content"])
+        return fake_completion("checkpoint")
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    # A previous checkpoint far above the checkpoint share of the budget.
+    giant = "g" * 100000
+    messages = [msg("assistant", heavy())]
+    summary = update_checkpoint(client, "m", giant, messages, 8192)
+    assert summary == "checkpoint"
+    # The giant checkpoint was truncated for the call's payload.
+    assert "### PREVIOUS CHECKPOINT:\nggg" in calls[0]
+    assert len(calls[0]) < len(giant)
+
+
+def test_transcript_share_and_checkpoint_share():
+    # The checkpoint share is bounded by the budget (the floor kicks in
+    # for tiny budgets) and never exceeds it.
+    assert checkpoint_share(1024) == 256
+    assert checkpoint_share(65536) == 13107
+    assert checkpoint_share(65536) < 65536
+
+
+def test_prune_pass_skips_non_strings_and_placeholders():
+    """The iterative prune pass skips non-tool and placeholder messages."""
+    from coding_harness.compaction import PRUNED_PLACEHOLDER, _prune_pass
+
+    messages = [
+        msg("assistant", "a" * 40000),  # not a tool message
+        msg("tool", PRUNED_PLACEHOLDER),  # placeholder: untouched
+        msg("tool", None),  # non-string content: untouched
+        msg("tool", "short"),  # below the threshold: untouched
+    ]
+    assert _prune_pass(messages, len(messages), 10, 5, 5) == 0
+    assert messages[0]["content"] == "a" * 40000
+    assert messages[1]["content"] == PRUNED_PLACEHOLDER
+    assert messages[3]["content"] == "short"
+
+
+def test_truncate_tokens_short_text_unchanged():
+    """A text within the limit is returned verbatim."""
+    from coding_harness.compaction import _truncate_tokens
+
+    assert _truncate_tokens("short text", 100) == "short text"
