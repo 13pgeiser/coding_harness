@@ -107,7 +107,24 @@ def fake_completion(content="checkpoint"):
     )
 
 
+def fake_chunk(content="checkpoint"):
+    """One streaming chat.completion.chunk carrying the given content."""
+    delta = SimpleNamespace(content=content)
+    choice = SimpleNamespace(delta=delta, finish_reason=None)
+    return SimpleNamespace(usage=None, choices=[choice])
+
+
+def fake_stream(content="checkpoint"):
+    """An iterator of streaming chunks (one chunk per character would be
+    too slow; the whole content in a single chunk is enough for the
+    tests: the compaction call only assembles the delta contents)."""
+    return iter([fake_chunk(content)])
+
+
 def fake_client(content="checkpoint"):
     client = mock.MagicMock()
-    client.chat.completions.create.return_value = fake_completion(content)
+    # A fresh stream per call: the checkpoint call streams, and an
+    # exhausted iterator would yield nothing on a second call (the
+    # chunked summarization calls each need their own stream).
+    client.chat.completions.create.side_effect = lambda **kw: fake_stream(content)
     return client

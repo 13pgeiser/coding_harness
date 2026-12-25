@@ -423,6 +423,39 @@ def _compact_started() -> None:
     ui.CONSOLE.print("[cyan]Compaction in progress...[/cyan]")
 
 
+def _compact_failed(reason: str) -> None:
+    """Warn the user when a compaction's summarization failed.
+
+    Without this the failure is silent: the history stays over budget and
+    the next step triggers the same doomed summarization again (the
+    compaction loop - every step burning a full timeout window on the
+    failed call, the run too slow to be usable).
+    """
+    ui.CONSOLE.print(
+        f"[yellow]Context compaction failed: {reason}. The history is "
+        "kept untouched; the next request may exceed the context "
+        "window.[/yellow]"
+    )
+
+
+def _compact_failed_message(reason: str, step: int) -> dict:
+    """The model-facing note of a failed compaction.
+
+    Fed back to the model so it knows the context could not be compacted
+    and should keep its steps small (the history grows until the next
+    successful compaction).
+    """
+    return {
+        "role": "user",
+        "content": (
+            f"The context compaction before step {step} failed: {reason}. "
+            "The conversation history is kept as it is - please keep your "
+            "steps small (short tool outputs, no huge file rewrites) so "
+            "the history stays within the context window."
+        ),
+    }
+
+
 def _ask_pending_context(interrupt: InterruptRequest | None) -> None:
     """Ask for the follow-up context of a queued key press, once.
 
@@ -553,6 +586,13 @@ def run_agent(
             # feeds both the context counter and the compaction check.
             estimate = estimate_tokens(messages)
         compaction_cancelled = False
+        compaction_failed = None
+
+        def _note_compaction_failure(reason: str, step: int = step) -> None:
+            nonlocal compaction_failed
+            _compact_failed(reason)
+            compaction_failed = _compact_failed_message(reason, step)
+
         try:
             if (
                 compactor is not None
@@ -567,6 +607,7 @@ def run_agent(
                     on_summary=_show_summary,
                     on_start=_compact_started,
                     deadline=deadline,
+                    on_failure=_note_compaction_failure,
                 )
             ):
                 # We restart "fresh": the loop-detection windows are cleared.
@@ -579,6 +620,15 @@ def run_agent(
             # cancelled like any other step timeout (the history is kept
             # untouched - the cancelled summarization changed nothing).
             compaction_cancelled = True
+        if not compaction_cancelled and compaction_failed is not None:
+            # A failed compaction (the summarization failed permanently):
+            # the history is kept, so the next step would trigger the same
+            # doomed summarization again (the compaction loop). The model
+            # is told - it keeps its steps small until the next successful
+            # compaction (the note is logged like every other message).
+            messages.append(compaction_failed)
+            if compactor is not None and compactor.session_log is not None:
+                compactor.session_log.log_message(compaction_failed)
         if compaction_cancelled:
             duration = time.monotonic() - step_start
             message = (

@@ -165,8 +165,16 @@ make run ARGS="--base-url http://localhost:8080/v1"
   pruned first; if the history is still too large, the middle of the older
   turns is summarized by the model into a rolling checkpoint. The system
   prompt, the initial goal and the most recent messages are never compacted.
-  Every conversation message is logged to
-  `.coding_harness_session.jsonl`, which backs the resumable sessions.
+  The summarization call streams with its own, longer read timeout
+  (`CHECKPOINT_TIMEOUT` = 600s, per chunk): a checkpoint call carries a
+  huge prompt and generates a long checkpoint, so a slow local model can
+  need minutes - the short client timeout would abort it mid-generation
+  and the failed compaction would repeat the identical doomed call on
+  every step. If the summarization fails permanently (or returns an
+  empty checkpoint), the history is kept untouched, you are warned and
+  the model is told to keep its steps small. Every conversation message
+  is logged to `.coding_harness_session.jsonl`, which backs the
+  resumable sessions.
 - **Loop & repetition detection**: the guard is progress-aware — repetition
   alone is never treated as a loop. Identical tool calls, near-duplicate
   long shell commands, state oscillations and repeated error signatures are

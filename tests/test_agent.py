@@ -160,7 +160,7 @@ def test_run_agent_context_counter_survives_compaction(capsys, tmp_path, monkeyp
     ]
     # The first stream call returns a tool call (so a second step runs),
     # the second returns plain text. The stateless compaction call
-    # (stream=False) gets a completion object with the checkpoint.
+    # streams too: it gets a chunk stream carrying the checkpoint.
     streams = iter(
         [
             [make_chunk(tool_calls=[make_fragment(0, "c1", "read_file", "{}")])],
@@ -170,15 +170,11 @@ def test_run_agent_context_counter_survives_compaction(capsys, tmp_path, monkeyp
     client = mock.MagicMock()
 
     def create(**kwargs):
-        if kwargs.get("stream"):
+        if kwargs.get("tools"):
+            # The agent's streaming request.
             return next(streams)
-        return SimpleNamespace(
-            choices=[
-                SimpleNamespace(
-                    message=SimpleNamespace(content="## Primary Goal\ncheckpoint")
-                )
-            ]
-        )
+        # The stateless compaction call (no tools): a chunk stream.
+        return iter([make_chunk(content="## Primary Goal\ncheckpoint")])
 
     client.chat.completions.create.side_effect = create
     log = SessionLog(str(tmp_path / "session.jsonl"))
@@ -3941,3 +3937,98 @@ def test_run_agent_cancels_step_when_compaction_exceeds_deadline(capsys):
     assert client.chat.completions.create.call_count == 0
     assert messages[-1]["role"] == "user"
     assert "compaction exceeded the step timeout" in messages[-1]["content"]
+
+
+def test_run_agent_reports_failed_compaction_to_model(capsys):
+    """A failed compaction is reported to the model (the loop regression).
+
+    The compaction's summarization failed permanently (the client's
+    short read timeout aborted it mid-generation - radiance: the
+    identical ``msgs=2 tools=0`` request ending in ``finish=abort`` at
+    exactly the client timeout, on every step). Without the report the
+    history stays over budget and the next step triggers the same doomed
+    call again (the compaction loop). The model must be told the
+    compaction failed (and to keep its steps small) so it does not keep
+    inflating the history.
+    """
+    from coding_harness.compaction import Compactor
+
+    client = mock.MagicMock()
+    # One text-only reply: the run finishes after the first step.
+    client.chat.completions.create.side_effect = [
+        [make_chunk(content="done")],
+    ]
+    compactor = mock.MagicMock(spec=Compactor)
+    compactor.compact.side_effect = lambda *a, **kw: kw["on_failure"](
+        "the summarization call failed"
+    )
+    compactor.session_log = None
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+    ]
+    printed = []
+    with (
+        mock.patch.object(ui.CONSOLE, "print", side_effect=printed.append),
+        mock.patch.object(ui, "ElapsedSpinner"),
+    ):
+        run_agent(
+            client,
+            "m",
+            messages,
+            max_context=1000,
+            step_timeout=5.0,
+            compactor=compactor,
+        )
+    # The failure note was fed back to the model (before the request).
+    notes = [
+        m
+        for m in messages
+        if m.get("role") == "user"
+        and "context compaction" in str(m.get("content"))
+        and "failed" in str(m.get("content"))
+    ]
+    assert notes, "the failed compaction must be reported to the model"
+    assert "keep your steps small" in notes[0]["content"]
+    # The user saw the warning (through the console).
+    assert any("Context compaction failed" in str(p) for p in printed), (
+        "the user must be warned about the failed compaction"
+    )
+
+
+def test_run_agent_compaction_failure_note_logged_once(capsys, tmp_path):
+    """The failure note is logged like every other message (resume-safe)."""
+    from coding_harness.compaction import Compactor, SessionLog
+
+    log = SessionLog(str(tmp_path / "session.jsonl"))
+    client = mock.MagicMock()
+    client.chat.completions.create.side_effect = [
+        [make_chunk(content="done")],
+    ]
+    compactor = mock.MagicMock(spec=Compactor)
+    compactor.compact.side_effect = lambda *a, **kw: kw["on_failure"](
+        "the summarization call failed"
+    )
+    compactor.session_log = log
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+    ]
+    with (
+        mock.patch.object(ui.CONSOLE, "print"),
+        mock.patch.object(ui, "ElapsedSpinner"),
+    ):
+        run_agent(
+            client,
+            "m",
+            messages,
+            max_context=1000,
+            step_timeout=5.0,
+            compactor=compactor,
+        )
+    logged = [e for e in log.events() if e.get("type") == "message"]
+    assert any(
+        "context compaction" in str(e.get("message", {}).get("content"))
+        and "failed" in str(e.get("message", {}).get("content"))
+        for e in logged
+    )

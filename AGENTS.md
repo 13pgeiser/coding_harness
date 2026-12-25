@@ -156,10 +156,23 @@ the token budget (`coding_harness/compaction.py`):
   exceed the model's context by itself. The rolling previous checkpoint
   is bounded too (`CHECKPOINT_SHARE` of the call's budget, head-first
   truncated), so a checkpoint grown by many compactions can never push
-  the transcript of the next chunk out of the call's budget. The call is
-  retried on transient failures; if it fails permanently (or returns an
-  empty checkpoint), the history and the previous checkpoint are kept
-  untouched. The history becomes
+  the transcript of the next chunk out of the call's budget. The call
+  **streams** with its own read timeout (`CHECKPOINT_TIMEOUT` = 600s,
+  per chunk): a checkpoint call carries a huge prompt and generates a
+  long checkpoint, so a slow local model can need minutes - the client's
+  short `CLIENT_TIMEOUT` would abort such a call mid-generation (the
+  model keeps generating, the client gives up), and the failed
+  compaction would repeat the identical doomed call on every step (the
+  compaction loop: every step burning a full timeout window on the
+  failed call). The call is retried on transient failures with a bounded
+  count (`CHECKPOINT_MAX_RETRY` = 1 < `MAX_RETRY`: every failed attempt
+  burns a full timeout window, and an identical retry of a failed
+  checkpoint call is very unlikely to succeed); if it fails permanently
+  (or returns an empty checkpoint), the history and the previous
+  checkpoint are kept untouched **and the failure is reported**
+  (`on_failure`): the user sees a warning and the model is told the
+  compaction failed (keep your steps small), so the run does not
+  silently loop on the same doomed call. The history becomes
   `[system_prompt, initial_goal, summary_message, *recent_messages]`.
 - **Session log**: every conversation message is appended to
   `.coding_harness_session.jsonl` in the working directory (one JSON
@@ -235,6 +248,12 @@ run leaves it behind for the next start.
 - The OpenAI client has a connection/read timeout (`CLIENT_TIMEOUT` =
   60s), so a wedged proxy cannot hang a single read indefinitely; the
   step deadline (`--step-timeout`) is the watchdog for the whole step.
+  The compaction's summarization call is the exception: it streams with
+  its own, much longer per-chunk timeout (`CHECKPOINT_TIMEOUT` = 600s),
+  because a checkpoint call (huge prompt + long generation) legitimately
+  needs minutes on a slow local model - the short client timeout would
+  abort it mid-generation and the failed compaction would repeat the
+  identical doomed call on every step (the compaction loop).
 - `--step-timeout` must be a positive number; invalid values are rejected
   at startup.
 - Tool output fed back to the model is capped at `MAX_TOOL_TOKEN` (16384)

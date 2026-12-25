@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from conftest import fake_client, fake_completion
+from conftest import fake_chunk, fake_client, fake_stream
 from conftest import make_msg as msg
 from conftest import make_tool_call as tool_call
 
@@ -302,29 +302,47 @@ def test_update_checkpoint_first_compaction_marker():
 
 def test_update_checkpoint_empty_content_becomes_empty_string():
     client = mock.MagicMock()
-    client.chat.completions.create.return_value = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=None))]
+    client.chat.completions.create.return_value = iter(
+        [
+            SimpleNamespace(
+                usage=None,
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content=None), finish_reason=None
+                    )
+                ],
+            )
+        ]
     )
     assert update_checkpoint(client, "m", None, []) == ""
 
 
 def test_update_checkpoint_returns_none_on_permanent_failure(monkeypatch):
-    """A proxy that fails after the retries yields None, not an exception (H3)."""
+    """A proxy that fails after the retries yields None, not an exception (H3).
+
+    The retry count of the checkpoint call is bounded (CHECKPOINT_MAX_RETRY
+    < the shared MAX_RETRY): every failed attempt burns a full timeout
+    window, and an identical retry of a failed checkpoint call is very
+    unlikely to succeed (the compaction-loop regression: the failed call
+    repeated on every step).
+    """
     monkeypatch.setattr(retry_module.time, "sleep", lambda s: None)
     client = mock.MagicMock()
     client.chat.completions.create.side_effect = RuntimeError("proxy exploded")
     assert update_checkpoint(client, "m", None, []) is None
-    assert client.chat.completions.create.call_count == retry_module.MAX_RETRY + 1
+    assert (
+        client.chat.completions.create.call_count == compaction.CHECKPOINT_MAX_RETRY + 1
+    )
+    assert compaction.CHECKPOINT_MAX_RETRY < retry_module.MAX_RETRY
 
 
 def test_update_checkpoint_retries_transient_failure(monkeypatch):
     """The first attempt fails, the retry succeeds."""
     monkeypatch.setattr(retry_module.time, "sleep", lambda s: None)
     client = mock.MagicMock()
-    good = fake_client("### CHECKPOINT\nnew state")
     client.chat.completions.create.side_effect = [
         RuntimeError("proxy exploded"),
-        good.chat.completions.create.return_value,
+        fake_stream("### CHECKPOINT\nnew state"),
     ]
     result = update_checkpoint(client, "m", None, [])
     assert result == "### CHECKPOINT\nnew state"
@@ -957,8 +975,85 @@ def test_compact_empty_summary_after_pruning_keeps_pruned(tmp_path):
     c.client.chat.completions.create.assert_called_once()
 
 
+def test_compact_reports_permanent_summarization_failure(tmp_path, monkeypatch):
+    """Regression of the compaction loop (compaction.log, steps 965-972).
+
+    The summarization call failed permanently (the client's short read
+    timeout aborted it mid-generation; the radiance log shows the
+    identical ``msgs=2 tools=0`` request ending in ``finish=abort`` at
+    exactly the client timeout, on every step). The history stayed over
+    budget and the next step triggered the same doomed call again - the
+    loop burned a full timeout window on every step. The failure must be
+    reported through ``on_failure`` so the caller can surface it (and
+    tell the model to keep its steps small) instead of looping silently.
+    """
+    monkeypatch.setattr(retry_module.time, "sleep", lambda s: None)
+    client = mock.MagicMock()
+    client.chat.completions.create.side_effect = RuntimeError("proxy exploded")
+    c = Compactor(client, "m", 100, min_remaining=5)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", None, tool_calls=[tool_call()]),
+        msg("tool", "small", tool_call_id="c1"),
+        msg("assistant", "a " * 400),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    failures = []
+    # Over budget; the summarization fails permanently.
+    assert c.compact(messages, 100000, on_failure=failures.append) is False
+    assert len(failures) == 1
+    assert "summarization call failed" in failures[0]
+    # The history was kept untouched (no summary message inserted).
+    assert not any(
+        "compacted into this checkpoint" in str(m.get("content")) for m in messages
+    )
+
+
+def test_compact_reports_empty_checkpoint_failure(tmp_path):
+    """An empty checkpoint is reported through on_failure too."""
+    c = Compactor(fake_client("   "), "m", 100, min_remaining=5)
+    messages = [
+        msg("system", "sys"),
+        msg("user", "goal"),
+        msg("assistant", None, tool_calls=[tool_call()]),
+        msg("tool", "small", tool_call_id="c1"),
+        msg("assistant", "a " * 400),
+        msg("user", "r1"),
+        msg("assistant", "r2"),
+        msg("user", "r3"),
+        msg("assistant", "r4"),
+    ]
+    failures = []
+    assert c.compact(messages, 100000, on_failure=failures.append) is False
+    assert len(failures) == 1
+    assert "empty checkpoint" in failures[0]
+
+
+def test_checkpoint_call_streams_with_its_own_timeout():
+    """The checkpoint call streams with CHECKPOINT_TIMEOUT (per chunk).
+
+    The client-level read timeout is far too short for a checkpoint call
+    (a huge prompt + a long generation): a non-streaming call aborts
+    mid-generation (radiance: ``finish=abort`` at exactly the client
+    timeout), and the failed compaction repeats the identical doomed
+    call on every step. The call must stream with its own, longer
+    per-chunk timeout so a slow-but-progressing generation finishes.
+    """
+    client = fake_client("checkpoint text")
+    result = update_checkpoint(client, "m", None, [msg("assistant", "turn")])
+    assert result == "checkpoint text"
+    kwargs = client.chat.completions.create.call_args.kwargs
+    assert kwargs["stream"] is True
+    assert kwargs["timeout"] == compaction.CHECKPOINT_TIMEOUT
+    assert compaction.CHECKPOINT_TIMEOUT > 60.0  # longer than CLIENT_TIMEOUT
+
+
 def _response(content="checkpoint"):
-    return fake_completion(content)
+    return fake_stream(content)
 
 
 def test_summarization_budget_defaults_without_window():
@@ -1112,7 +1207,7 @@ def test_compact_summarizes_when_proxy_still_over_budget(tmp_path):
 
     def create(**kwargs):
         calls.append(kwargs["messages"])
-        return fake_completion("## Primary Goal\nrecovered")
+        return fake_stream("## Primary Goal\nrecovered")
 
     c.client.chat.completions.create.side_effect = create
     assert c.compact(messages, proxy) is True
@@ -1230,7 +1325,7 @@ def test_compact_recent_pruning_keeps_small_recent_outputs(tmp_path):
         msg("assistant", "r4"),
     ]
     before = messages[7]["content"]
-    c.client.chat.completions.create.side_effect = lambda **kw: fake_completion("ck")
+    c.client.chat.completions.create.side_effect = lambda **kw: fake_stream("ck")
     assert c.compact(messages, 10**6) is True
     # The ~1000-token recent output survived the recent pruning.
     assert messages[7]["content"] == before
@@ -1289,7 +1384,7 @@ def test_compact_recent_pruning_without_max_context_is_a_noop(tmp_path):
     # a *recent* message: the regular pruning must not touch it and the
     # recent pruning stays inactive without a known window.
     before = messages[6]["content"]
-    c.client.chat.completions.create.side_effect = lambda **kw: fake_completion("ck")
+    c.client.chat.completions.create.side_effect = lambda **kw: fake_stream("ck")
     # A forced compaction: the budget check is skipped, but without a
     # known window no message is ever pruned by the recent pruning.
     assert c.force_compact(messages) is True
@@ -1339,15 +1434,21 @@ def test_checkpoint_call_runs_under_the_deadline(monkeypatch):
 
     def create(**kwargs):
         calls.append(1)
-        time.sleep(2.0)  # blocks past the deadline
-        return fake_completion("checkpoint")
+
+        def stream():
+            time.sleep(2.0)  # blocks past the deadline
+            yield fake_chunk(content="checkpoint")
+
+        return stream()
 
     client = SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))
     )
     # The retry is replaced by a direct call, so the single failing
     # attempt is the one the deadline must catch.
-    monkeypatch.setattr("coding_harness.compaction._retry_request", lambda fn: fn())
+    monkeypatch.setattr(
+        "coding_harness.compaction._retry_request", lambda fn, **kw: fn()
+    )
     with pytest.raises(DeadlineExceeded):
         update_checkpoint(
             client,
@@ -1367,7 +1468,7 @@ def test_update_checkpoint_bounded_rolling_checkpoint():
 
     def create(**kwargs):
         calls.append(kwargs["messages"][1]["content"])
-        return fake_completion("checkpoint")
+        return fake_stream("checkpoint")
 
     client = SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))

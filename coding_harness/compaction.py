@@ -44,6 +44,21 @@ from coding_harness.deadline import DeadlineExceeded, deadline_guard
 from coding_harness.retry import retry_request as _retry_request
 from coding_harness.tokens import count_tokens, truncate_text
 
+# Read timeout (seconds) of the summarization calls. The client-level
+# timeout is far too short for them: a checkpoint call carries a huge
+# (multi-chunk) prompt and generates a long checkpoint, so a slow local
+# model can need minutes - the client aborts such a call mid-generation
+# (radiance: ``finish=abort`` at exactly the client timeout, the model
+# still generating), the history is never compacted and the next step
+# triggers the same doomed call again (the compaction loop). The timeout
+# is per *chunk* (the call streams): a slow-but-progressing generation
+# is never cut off; only a truly wedged call aborts.
+CHECKPOINT_TIMEOUT = 600.0
+# Retries of a failed summarization call: less than the shared policy's
+# MAX_RETRY, because every failed attempt burns a full timeout window
+# (and the failure is reported to the user/model instead of looping).
+CHECKPOINT_MAX_RETRY = 1
+
 # Compact once the history reaches this share of the context window.
 COMPACT_RATIO = 0.8
 # Compact as well when fewer than this many tokens are left.
@@ -351,6 +366,16 @@ def _checkpoint_call(
     The call runs under ``deadline`` (the step's timeout): a blocking
     summarization request must never stall the run - the step watchdog
     covers every phase of a step, not only the streaming loop.
+
+    The request **streams** with a per-chunk read timeout
+    (:data:`CHECKPOINT_TIMEOUT`): a checkpoint call carries a huge
+    prompt and generates a long checkpoint, so a slow local model can
+    need minutes - a non-streaming call with the client's short read
+    timeout aborts such a call mid-generation (the model keeps
+    generating, the client gives up), and the failed compaction repeats
+    the identical doomed call on every step (the compaction loop). With
+    streaming the timeout applies per chunk: a slow-but-progressing
+    generation is never cut off, only a truly wedged one aborts.
     """
     user_payload = (
         "### PREVIOUS CHECKPOINT:\n"
@@ -358,18 +383,26 @@ def _checkpoint_call(
         "### NEW CONVERSATION TURNS TO MERGE:\n"
         f"{transcript}"
     )
+    content = ""
     with deadline_guard(deadline):
-        response = client.chat.completions.create(
+        stream = client.chat.completions.create(
             model=model,
             temperature=0.0,  # deterministic: prevent creative drift
             messages=[
                 {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
                 {"role": "user", "content": user_payload},
             ],
+            stream=True,
+            stream_options={"include_usage": True},
+            timeout=CHECKPOINT_TIMEOUT,
         )
-    message = response.choices[0].message
-    content = getattr(message, "content", None)
-    return content if isinstance(content, str) else ""
+        for chunk in stream:
+            for choice in getattr(chunk, "choices", None) or []:
+                delta = getattr(choice, "delta", None)
+                piece = getattr(delta, "content", None) if delta is not None else None
+                if isinstance(piece, str):
+                    content += piece
+    return content
 
 
 def _chunked_transcript(messages: list, budget: int) -> list[str]:
@@ -460,7 +493,11 @@ def update_checkpoint(
             return _checkpoint_call(client, model, previous, chunk, deadline)
 
         try:
-            summary = _retry_request(_call)
+            # The retry count is bounded (CHECKPOINT_MAX_RETRY < the
+            # shared MAX_RETRY): every failed attempt burns a full
+            # timeout window, and a checkpoint call that fails once is
+            # very unlikely to succeed on an identical retry.
+            summary = _retry_request(_call, max_retry=CHECKPOINT_MAX_RETRY)
         except DeadlineExceeded:
             # The step deadline passed: not a transient failure - the
             # exception propagates so the caller cancels the step (the
@@ -717,6 +754,7 @@ class Compactor:
         on_summary=None,
         on_start=None,
         deadline: float | None = None,
+        on_failure=None,
     ) -> bool:
         """Compact ``messages`` regardless of the budget (the ``/compact``
         command).
@@ -729,7 +767,10 @@ class Compactor:
         a progress message while the potentially long work runs.
         ``deadline`` (optional, a ``time.monotonic()`` value) bounds the
         blocking summarization calls; when it passes the run is not
-        stalled (see :func:`update_checkpoint`).
+        stalled (see :func:`update_checkpoint`). ``on_failure``
+        (optional) receives a message when the summarization failed
+        permanently (the history is kept): the caller reports it instead
+        of silently triggering the same doomed compaction again.
         """
         return self._compact(
             messages,
@@ -738,6 +779,7 @@ class Compactor:
             force=True,
             on_start=on_start,
             deadline=deadline,
+            on_failure=on_failure,
         )
 
     def compact(
@@ -747,6 +789,7 @@ class Compactor:
         on_summary=None,
         on_start=None,
         deadline: float | None = None,
+        on_failure=None,
     ) -> bool:
         """Compact ``messages`` in place if the budget is exceeded.
 
@@ -758,7 +801,10 @@ class Compactor:
         UI can show a progress message during the (potentially long) work.
         ``deadline`` (optional, a ``time.monotonic()`` value) bounds the
         blocking summarization calls; when it passes the run is not
-        stalled (see :func:`update_checkpoint`).
+        stalled (see :func:`update_checkpoint`). ``on_failure``
+        (optional) receives a message when the summarization failed
+        permanently (the history is kept): the caller reports it instead
+        of silently triggering the same doomed compaction again.
         """
         return self._compact(
             messages,
@@ -767,6 +813,7 @@ class Compactor:
             force=False,
             on_start=on_start,
             deadline=deadline,
+            on_failure=on_failure,
         )
 
     def _recent_target(self, messages: list, local_after: int) -> int:
@@ -794,6 +841,7 @@ class Compactor:
         force: bool = False,
         on_start=None,
         deadline: float | None = None,
+        on_failure=None,
     ) -> bool:
         """The shared compaction body (see :meth:`compact`/:meth:`force_compact`).
 
@@ -939,6 +987,24 @@ class Compactor:
             # The summarization failed permanently (None) or came back
             # empty: either way, replacing the history would lose
             # information. Keep it (with the pruned outputs, if any).
+            #
+            # Report the failure (when a hook is given): without this
+            # the history stays over budget and the next step triggers
+            # the same doomed summarization again - the compaction loop
+            # (every step burning a full timeout window on the failed
+            # call, the run too slow to be usable). The caller decides
+            # how to surface it (a warning for the user, a note for the
+            # model).
+            if on_failure is not None:
+                if summary is None:
+                    on_failure(
+                        "the context compaction could not summarize the "
+                        "conversation (the summarization call failed)"
+                    )
+                else:
+                    on_failure(
+                        "the context compaction got an empty checkpoint from the model"
+                    )
             return pruned > 0
 
         # Replace the history with
